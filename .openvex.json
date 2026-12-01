@@ -2,8 +2,8 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "https://github.com/dannysauer/stampbot/.openvex.json",
   "author": "Danny Sauer <github@dannysauer.com>",
-  "timestamp": "2026-11-19T06:54:41Z",
-  "version": 46,
+  "timestamp": "2026-12-01T08:22:28Z",
+  "version": 47,
   "statements": [
     {
       "vulnerability": {
@@ -847,6 +847,48 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "libsqlite3-0 is in the image because the python:3.14-slim base image installs it for CPython's _sqlite3 extension module, which loads only when code imports sqlite3. Neither Stampbot's code nor any runtime dependency in requirements.txt imports sqlite3, and Stampbot keeps no database. The flaw can only run when a process applies a changeset through the SQLite session extension, which Stampbot never does."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-107494",
+        "name": "CVE-2026-107494",
+        "description": "openssl: Denial of Service via unbounded QUIC frame"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libssl3t64"
+        },
+        {
+          "@id": "pkg:deb/debian/openssl"
+        },
+        {
+          "@id": "pkg:deb/debian/openssl-provider-legacy"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is in the image because the python:3.14-slim base image installs it for CPython's ssl module. Both flaws are in OpenSSL's QUIC implementation, which runs only when a program creates a QUIC connection through OpenSSL's QUIC API. CPython's ssl module creates only TLS-over-TCP contexts and has no binding for that API. Stampbot serves HTTP/1.1 over TCP through uvicorn, its outbound clients (httpx, requests, urllib3, PyGithub) do not support HTTP/3, and the cryptography package uses its own statically linked OpenSSL rather than these system packages. No code path in the image creates a QUIC connection."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-124709",
+        "name": "CVE-2026-124709",
+        "description": "openssl: Denial of Service via memory leak in QUIC"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libssl3t64"
+        },
+        {
+          "@id": "pkg:deb/debian/openssl"
+        },
+        {
+          "@id": "pkg:deb/debian/openssl-provider-legacy"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "OpenSSL is in the image because the python:3.14-slim base image installs it for CPython's ssl module. Both flaws are in OpenSSL's QUIC implementation, which runs only when a program creates a QUIC connection through OpenSSL's QUIC API. CPython's ssl module creates only TLS-over-TCP contexts and has no binding for that API. Stampbot serves HTTP/1.1 over TCP through uvicorn, its outbound clients (httpx, requests, urllib3, PyGithub) do not support HTTP/3, and the cryptography package uses its own statically linked OpenSSL rather than these system packages. No code path in the image creates a QUIC connection."
     }
   ]
 }
