@@ -1016,7 +1016,8 @@ class WebhookHandler:
                 # Another replica may have approved the same head in the same
                 # second. Keep the newest approval: GitHub counts only a
                 # reviewer's latest review, so dismissing it would leave the
-                # pull request unapproved.
+                # pull request unapproved. The outcome of this cleanup never
+                # changes the result of the approval that was posted.
                 await self._dismiss_approvals(
                     installation_id,
                     repo_full_name,
