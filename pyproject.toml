@@ -24,7 +24,7 @@ classifiers = [
 
 [tool.poetry.dependencies]
 python = ">=3.11,<3.15"
-fastapi = "0.165.2"
+fastapi = "0.168.0"
 uvicorn = {extras = ["standard"], version = "0.56.0"}
 pydantic = "2.14.4"
 pydantic-settings = "2.16.4"
@@ -42,14 +42,14 @@ opentelemetry-exporter-otlp = "1.44.0"
 structlog = "26.1.0"
 httpx = "0.29.0"
 toml = "0.10.2"
-regex = "2026.12.6"
+regex = "2026.12.10"
 cachetools = "7.3.6"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "9.2.0"
 pytest-cov = "7.1.0"
 pytest-asyncio = "1.5.0"
-ruff = "0.17.6"
+ruff = "0.17.7"
 mypy = "2.4.1"
 types-toml = "0.10.8.20260518"
 types-cachetools = "7.0.0.20260713"
