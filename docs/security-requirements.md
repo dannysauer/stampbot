@@ -123,6 +123,12 @@ named.
 
 - Follow the repository's pinning policy for Python packages, Actions, and
   container bases.
+- Run Renovate's dependency resolution and export on a read-only runner
+  without the automation App key or persisted checkout credentials. A fresh
+  runner checks the artifact contains only the two expected nonempty regular
+  files and stages them as data against the pushed revision. Only a changed
+  export needs the App's repository contents write permission. Review both
+  generated files in the pull request.
 - Keep CodeQL, secret detection, fuzzing, dependency review, and container
   scanning active.
 - If you suppress a finding, record why and set an expiry or follow-up.
