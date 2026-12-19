@@ -137,6 +137,18 @@ The default test command excludes tests marked `live`. Live tests make network
 requests. Run them only against an installation and account you are authorized
 to use, and keep credentials and private response data out of test output.
 
+### Check upgrade compatibility
+
+`make test` includes the upgrade suite. To run it alone, use
+`.venv/bin/pytest --no-cov tests/test_upgrade_compatibility.py`.
+
+The suite sends signed, synthetic webhooks through the local HTTP endpoint
+with a mocked GitHub client. It checks supported v2.0.0 behavior for default
+labels, valid `stampbot.toml` filters and legacy author keys, first-line
+ChatOps commands from the comment author, and disabled automation. When
+changing those interfaces, keep examples from prior releases in the suite.
+Document intentional changes and migration steps alongside the new tests.
+
 ## Name branches and commits
 
 Use a short branch name with a conventional prefix such as `feat/`, `fix/`,
