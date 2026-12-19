@@ -26,6 +26,7 @@ operational procedures, reference facts, and design discussion separate.
 
 | You want to know… | Read |
 | --- | --- |
+| How a pull request affects the next release | [Preview a release](release-preview.md) |
 | How a signed webhook becomes a GitHub review | [Architecture](architecture.md) |
 | Which trust and failure properties changes must preserve | [Security requirements](security-requirements.md) |
 

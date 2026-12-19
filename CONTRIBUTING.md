@@ -117,6 +117,22 @@ provenance verifier compatibility. Check the
 [Scorecard findings tracker](https://github.com/dannysauer/stampbot/issues/267)
 before you change how those workflows are pinned.
 
+### Check a pull request image
+
+On pull requests, `Build Docker Image` creates an amd64 Docker archive.
+`Build PR Image` verifies that the archive loads under the expected local
+tag and records the image ID. `Security Scan (PR)` scans the archive with
+Trivy. `Image Contents` loads the same archive and runs the checks against
+that ID with registry pulls disabled.
+
+The four checks use read-only repository permissions. They publish no
+image tags, registry cache entries or pull request comments. To inspect the
+image locally, download the `stampbot-pr-image` artifact from the CI run
+within seven days. Rerun the build if the archive has expired.
+
+The separate `Publish Docker Image` job updates GHCR and its build cache on
+pushes to `main` and `develop` and on full manual CI runs.
+
 ## Check the result
 
 Run every check that applies to the files you changed. This table gives the
@@ -136,6 +152,18 @@ cannot run a check, name it and explain why in the pull request.
 The default test command excludes tests marked `live`. Live tests make network
 requests. Run them only against an installation and account you are authorized
 to use, and keep credentials and private response data out of test output.
+
+### Check upgrade compatibility
+
+`make test` includes the upgrade suite. To run it alone, use
+`.venv/bin/pytest --no-cov tests/test_upgrade_compatibility.py`.
+
+The suite sends signed, synthetic webhooks through the local HTTP endpoint
+with a mocked GitHub client. It checks supported v2.0.0 behavior for default
+labels, valid `stampbot.toml` filters and legacy author keys, first-line
+ChatOps commands from the comment author, and disabled automation. When
+changing those interfaces, keep examples from prior releases in the suite.
+Document intentional changes and migration steps alongside the new tests.
 
 ## Name branches and commits
 

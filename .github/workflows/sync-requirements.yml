@@ -1,6 +1,4 @@
-# Sync Poetry lock and requirements.txt when poetry files change
-# This workflow regenerates poetry.lock and requirements.txt from pyproject.toml
-# when Renovate (or other bots) update dependencies.
+# Regenerate the Poetry lock and runtime requirements on Renovate branches.
 name: Sync requirements.txt
 
 on:
@@ -11,26 +9,19 @@ on:
       - 'pyproject.toml'
       - 'poetry.lock'
 
-permissions: read-all
+permissions:
+  contents: read
 
 jobs:
-  sync:
+  generate:
+    if: github.event.deleted == false
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
-      - name: Generate app token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.AUTOMATION_ID }}
-          private-key: ${{ secrets.AUTOMATION_SECRET }}
-
-      - name: Checkout
+      - name: Checkout the pushed revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
-          token: ${{ steps.app-token.outputs.token }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Set up tools
         uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
@@ -46,26 +37,86 @@ jobs:
       - name: Export requirements.txt
         run: poetry export -f requirements.txt -o requirements.txt --only main
 
-      - name: Check for changes
-        id: changes
+      - name: Upload generated files
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: requirements-${{ github.sha }}
+          path: |
+            poetry.lock
+            requirements.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  publish:
+    needs: generate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the same revision on a fresh runner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download this run's output outside the checkout
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: requirements-${{ github.sha }}
+          path: ${{ runner.temp }}/generated
+
+      - name: Validate and commit only the generated files
+        id: commit
+        shell: bash
         run: |
-          if git diff --quiet poetry.lock requirements.txt; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF" == refs/heads/renovate/* ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+
+          # Treat the artifact as data. Include hidden entries in the count
+          # and stage regular files as blobs without running checkout filters.
+          shopt -s dotglob nullglob
+          files=("$RUNNER_TEMP"/generated/*)
+          [[ ${#files[@]} == 2 ]]
+          for name in poetry.lock requirements.txt; do
+            file="$RUNNER_TEMP/generated/$name"
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+            [[ "$(git ls-files --stage -- "$name")" == "100644 "* ]]
+            blob=$(git hash-object -w --no-filters -- "$file")
+            git update-index --cacheinfo "100644,$blob,$name"
+          done
+
+          if git diff --cached --quiet; then
+            echo "Generated files are already current."
+            exit 0
           fi
 
-      - name: Commit and push
-        if: steps.changes.outputs.changed == 'true'
-        run: |
+          # Match gitIgnoredAuthors so Renovate keeps refreshing the PR.
           git config user.name "github-actions[bot]"
-          # Match renovate.json gitIgnoredAuthors so Renovate ignores this
-          # commit and keeps refreshing the PR after we push the synced files.
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add poetry.lock requirements.txt
           git commit -m "chore: sync poetry lock and requirements"
-          # Push with the automation app token (persisted by checkout). Unlike
-          # GITHUB_TOKEN pushes, which Actions' loop detection suppresses, this
-          # re-triggers the PR's CI and CodeQL runs directly, so no manual
-          # `gh workflow run` dispatch is needed.
-          git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate app token
+        if: steps.commit.outputs.changed == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.AUTOMATION_ID }}
+          private-key: ${{ secrets.AUTOMATION_SECRET }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+
+      - name: Push the sync commit to the originating Renovate branch
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        shell: bash
+        run: |
+          # An App push triggers CI and CodeQL. Keep credentials step-local
+          # and skip stale work if the branch has moved or disappeared.
+          auth='credential.helper=!gh auth git-credential'
+          tip=$(git -c "$auth" ls-remote --refs origin "$GITHUB_REF")
+          if [[ "$tip" != "$GITHUB_SHA"$'\t'"$GITHUB_REF" ]]; then
+            echo "The branch no longer points at the triggering commit."
+            exit 0
+          fi
+          git -c "$auth" push origin "HEAD:$GITHUB_REF"

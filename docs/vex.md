@@ -39,8 +39,13 @@ check on every pull request until it's fixed. That's intended: an unfixed
 vulnerability that affects Stampbot needs a maintainer's decision, not a quiet
 scanner.
 
-The scheduled security scan asks a GitHub Models language model whether each
-new finding affects Stampbot. The model writes the justification and impact
+The scheduled security scan reports medium findings in the run summary.
+Download the `medium-findings` artifact within 14 days to see package names,
+installed versions and available fixes. These findings need manual review.
+They do not trigger automatic issues, VEX changes or a failed PR check.
+
+The scheduled scan asks a GitHub Models language model whether each new
+high or critical finding affects Stampbot. The model writes the justification and impact
 statement from a fixed description of the app, without reading Stampbot's
 code. Findings it judges unaffected go into a
 `chore(security): update VEX statements from scheduled scan` pull request, and

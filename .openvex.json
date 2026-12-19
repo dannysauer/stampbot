@@ -2,8 +2,8 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "https://github.com/dannysauer/stampbot/.openvex.json",
   "author": "Danny Sauer <github@dannysauer.com>",
-  "timestamp": "2026-12-01T08:22:28Z",
-  "version": 47,
+  "timestamp": "2026-12-19T04:09:37Z",
+  "version": 48,
   "statements": [
     {
       "vulnerability": {
@@ -889,6 +889,54 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "OpenSSL is in the image because the python:3.14-slim base image installs it for CPython's ssl module. Both flaws are in OpenSSL's QUIC implementation, which runs only when a program creates a QUIC connection through OpenSSL's QUIC API. CPython's ssl module creates only TLS-over-TCP contexts and has no binding for that API. Stampbot serves HTTP/1.1 over TCP through uvicorn, its outbound clients (httpx, requests, urllib3, PyGithub) do not support HTTP/3, and the cryptography package uses its own statically linked OpenSSL rather than these system packages. No code path in the image creates a QUIC connection."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-119586",
+        "name": "CVE-2026-119586",
+        "description": "SQLite command-line recovery output"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libsqlite3-0"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The image contains libsqlite3 for Python, but does not ship the sqlite3 command-line shell that implements .recover. Stampbot does not run SQLite recovery. The Image Contents check verifies that the shell remains absent."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-91094",
+        "name": "CVE-2026-91094",
+        "description": "Debian source package extraction"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/dpkg"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The slim image uses dpkg for binary package updates at build time. It does not include dpkg-source, the tool that unpacks quilt source packages. Stampbot does not process source packages. The Image Contents check verifies that dpkg-source remains absent."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-146838",
+        "name": "CVE-2026-146838",
+        "description": "glibc character conversion for CP1255 and CP1258"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libc-bin"
+        },
+        {
+          "@id": "pkg:deb/debian/libc6"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The runtime image contains only C, C.utf8 and POSIX locales. None selects CP1255 or CP1258. Stampbot does not install or select additional locales. The Image Contents check verifies the installed locale list. Reassess this statement for customized images or mounted locale data."
     }
   ]
 }
