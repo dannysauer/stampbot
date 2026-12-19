@@ -370,7 +370,7 @@ jobs:
             # Group commits by type
             FOUND_COMMITS=false
             for type in feat fix docs chore refactor test ci; do
-              COMMITS=$(git log "$COMMIT_RANGE" --pretty=format:"- %s" --grep="^${type}:" --grep="^${type}(" -E 2>/dev/null || true)
+              COMMITS=$(git log "$COMMIT_RANGE" --format='%s' | awk -v type="$type" '$0 ~ ("^" type "([(][^)]*[)])?!?:") { print "- " $0 }')
               if [ -n "$COMMITS" ]; then
                 FOUND_COMMITS=true
                 case $type in
