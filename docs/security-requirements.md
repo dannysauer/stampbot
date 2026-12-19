@@ -29,7 +29,10 @@ untrusted input.
 - Use GitHub App and installation credentials, never a personal access token.
 - Request only the permissions in the
   [service settings reference](service-settings.md#github-app-permissions).
-- Check repository permission before an approve or unapprove ChatOps command.
+- Accept ChatOps commands only on a new comment whose first line contains
+  the command alone, without indentation.
+- Require the webhook sender and comment author to match by ID and login.
+  Check the sender's repository permission before an approve or unapprove command.
 - Create and dismiss reviews only under Stampbot's App identity.
 - Never merge pull requests or change branch protection.
 - Keep `reapprove` an explicit repository choice.

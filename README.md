@@ -44,8 +44,8 @@ alternatives. The author filter checks who opened the pull request, not who
 added the label.
 
 ChatOps follows a separate rule. A commenter with the configured repository
-permission can write `@stampbot approve` or `@stampbot unapprove`; label filters
-don't apply to that command.
+permission can put `@stampbot approve` or `@stampbot unapprove` alone on the
+first line of a new comment. Label filters don't apply to that command.
 
 Removing an approval label dismisses Stampbot's active reviews. A new commit
 makes the old approval stale. Stampbot approves the new head when

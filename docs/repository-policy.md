@@ -58,14 +58,20 @@ so a corrected file applies on the next event.
 | `allowed_users` | list of logins | `[]` | Deprecated. Merged into `allowed_authors`. |
 | `allowed_teams` | list of teams | `[]` | Deprecated. Merged into `allowed_authors`. A bare `team-slug` means a team in the repository owner's organization. |
 
-An empty filter list disables that filter.
+An empty filter list disables that filter. `approval_labels` and
+`required_labels` each accept up to 100 strings. Label and command entries
+must contain at least one non-whitespace character. Duplicate entries count
+toward the limit. Stampbot may need a separate GitHub lookup for each
+approval label missing from a pull request.
 
 `chatops_required_permission` checks the commenter's built-in GitHub role.
 For a custom role, Stampbot uses the base access level GitHub reports in the
 `permission` field.
 
-Command parsing reads one `\w+` word after `@stampbot`. Custom command words may
-contain letters, digits, and underscores; spaces and hyphens end the word.
+Put `@stampbot` and one command word alone on the first line of a new comment,
+without indentation. Add explanations on later lines. Custom command words
+may contain letters, digits and underscores. Stampbot ignores lines with
+extra words or punctuation and never runs commands on edits or deletions.
 
 ### Author entries
 
@@ -171,14 +177,16 @@ expression instead of depending on more time.
 When Stampbot loads a policy, it checks:
 
 - TOML syntax
+- that `auto_approve_on_label`, `reapprove`, and `chatops_enabled` use
+  unquoted `true` or `false`
+- that each label list contains at most 100 strings
 - `chatops_required_permission` against the permission list
 - that `approve_commands` and `unapprove_commands` are lists of strings
 - the type, count, length, and syntax of `required_title_patterns`
 - the format, count, and length of every author entry
 - that every team belongs to the repository owner's organization
 
-It doesn't reject every unknown key or every wrong TOML type, so use the types
-in the key table.
+Unknown keys can be ignored, so check each spelling against the key table.
 
 ## Missing and invalid policy
 

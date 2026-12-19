@@ -46,6 +46,18 @@ MAX_COMMENT_LENGTH = 65536  # 64KB - generous but prevents abuse
 PULL_REQUEST_ACTIONS = frozenset({"opened", "reopened", "labeled", "synchronize", "unlabeled"})
 
 NO_ACTION = {"status": "ignored", "message": "No action needed"}
+DISMISS_FAILED = "dismiss_failed"
+
+
+def _dismissal_result(success: bool) -> dict[str, str]:
+    """Distinguish a failed revocation from other handler-level errors."""
+    if success:
+        return {"status": "success", "message": "Approvals dismissed"}
+    return {
+        "status": "error",
+        "message": "Failed to dismiss approvals",
+        "error_code": DISMISS_FAILED,
+    }
 
 
 class Decision(Enum):
@@ -600,10 +612,7 @@ class WebhookHandler:
         )
         set_span_ok(span)
 
-        return {
-            "status": "success" if success else "error",
-            "message": "Approvals dismissed" if success else "Failed to dismiss approvals",
-        }
+        return _dismissal_result(success)
 
     async def _warn_missing_approval_labels(self, event: PullRequestEvent) -> None:
         """Warn when a configured approval label does not exist in the repository.
@@ -704,6 +713,36 @@ class WebhookHandler:
         """
         return bool(self._active_approvals_for_head(reviews, head_sha))
 
+    @staticmethod
+    def _chatops_sender(sender: object, author: object) -> str | None:
+        """Return the event sender's login only when they authored the comment.
+
+        Args:
+            sender: Sender from the signed webhook.
+            author: User attributed to the comment.
+
+        Returns:
+            The sender's login if both accounts agree on ID and login.
+        """
+        if not isinstance(sender, dict) or not isinstance(author, dict):
+            return None
+        sender_id = sender.get("id")
+        author_id = author.get("id")
+        login = sender.get("login")
+        author_login = author.get("login")
+        if (
+            type(sender_id) is not int
+            or sender_id <= 0
+            or type(author_id) is not int
+            or sender_id != author_id
+            or not isinstance(login, str)
+            or not login.strip()
+            or not isinstance(author_login, str)
+            or login.lower() != author_login.lower()
+        ):
+            return None
+        return login
+
     async def _handle_pr_comment(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Handle PR comment events for chatops.
 
@@ -713,18 +752,36 @@ class WebhookHandler:
         Returns:
             Response dictionary
         """
-        comment = payload.get("comment", {})
-        comment_body = comment.get("body", "")
+        if payload.get("action") != "created":
+            return {"status": "ignored", "message": "Not a new comment"}
+
+        comment = payload.get("comment")
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            return {"status": "ignored", "message": "Missing comment body"}
+        comment_body = comment["body"]
 
         # Security: limit comment length to prevent DoS
         if len(comment_body) > MAX_COMMENT_LENGTH:
             return {"status": "ignored", "message": "Comment too long"}
 
-        comment_body = comment_body.lower().strip()
-
-        # Check if bot is mentioned
-        if "@stampbot" not in comment_body:
+        first_line = comment_body.partition("\n")[0].lower()
+        if "@stampbot" not in first_line:
             return {"status": "ignored", "message": "Bot not mentioned"}
+
+        # Require an unindented command on its own first line. Later lines can
+        # explain it, but quoted messages and code samples cannot invoke it.
+        command_match = re.fullmatch(r"@stampbot[ \t]+(\w+)[ \t]*\r?", first_line)
+        if not command_match:
+            chatops_commands_total.labels(command="none", status="ignored").inc()
+            return {"status": "ignored", "message": "No command found"}
+        command = command_match.group(1)
+
+        commenter = self._chatops_sender(payload.get("sender"), comment.get("user"))
+        if not commenter:
+            return {"status": "ignored", "message": "Cannot verify comment author"}
+        app = comment.get("performed_via_github_app")
+        if isinstance(app, dict) and str(app.get("id")) == str(settings.app_id):
+            return {"status": "ignored", "message": "Own comment"}
 
         # Extract PR info
         if "pull_request" in payload.get("issue", {}):
@@ -743,7 +800,6 @@ class WebhookHandler:
         owner_login = repo_owner.get("login")
         owner_type = repo_owner.get("type")
         installation_id = payload.get("installation", {}).get("id")
-        commenter = comment.get("user", {}).get("login", "unknown")
 
         with create_span(
             "webhook.handle_chatops",
@@ -786,15 +842,6 @@ class WebhookHandler:
                 set_span_ok(span)
                 return {"status": "ignored", "message": "Chatops not enabled"}
 
-            # Parse command
-            command_match = re.search(r"@stampbot\s+(\w+)", comment_body)
-            if not command_match:
-                chatops_commands_total.labels(command="none", status="ignored").inc()
-                add_span_attributes(span, {"chatops.result": "no_command"})
-                set_span_ok(span)
-                return {"status": "ignored", "message": "No command found"}
-
-            command = command_match.group(1).lower()
             add_span_attributes(span, {"chatops.command": command})
 
             if command == "help":
@@ -897,10 +944,7 @@ class WebhookHandler:
                 )
                 set_span_ok(span)
 
-                return {
-                    "status": "success" if success else "error",
-                    "message": "Approvals dismissed" if success else "Failed to dismiss approvals",
-                }
+                return _dismissal_result(success)
 
             chatops_commands_total.labels(command="unknown", status="ignored").inc()
             add_span_attributes(span, {"chatops.result": "unknown_command"})
@@ -922,6 +966,8 @@ class WebhookHandler:
         lines.extend(
             [
                 "### ChatOps Commands",
+                "",
+                "Put the command alone on the first line of a new comment.",
                 "",
                 (
                     f"Approve and unapprove commands require "

@@ -45,7 +45,7 @@ from stampbot.metrics import (
 )
 from stampbot.telemetry import configure_telemetry, instrument_fastapi
 from stampbot.version import APP_VERSION
-from stampbot.webhook_handler import webhook_handler
+from stampbot.webhook_handler import DISMISS_FAILED, webhook_handler
 
 # Configure logging
 configure_logging()
@@ -466,6 +466,7 @@ async def _read_body_within_limit(request: Request) -> bytes:
 @app.post("/webhook")
 async def webhook(
     request: Request,
+    response: Response,
     x_github_event: str = Header(None, alias="X-GitHub-Event"),
     x_hub_signature_256: str = Header(None, alias="X-Hub-Signature-256"),
     x_github_delivery: str = Header(None, alias="X-GitHub-Delivery"),
@@ -474,6 +475,7 @@ async def webhook(
 
     Args:
         request: FastAPI request.
+        response: FastAPI response, marked as failed for incomplete revocations.
         x_github_event: GitHub event type.
         x_hub_signature_256: Webhook signature.
         x_github_delivery: GitHub delivery GUID, bound to logs and traces after
@@ -544,6 +546,8 @@ async def webhook(
             duration
         )
 
+        if result.get("error_code") == DISMISS_FAILED:
+            response.status_code = 500
         return result
     except Exception as e:
         errors_total.labels(error_type="webhook_handler_error").inc()

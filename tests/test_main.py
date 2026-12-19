@@ -15,7 +15,8 @@ import structlog.contextvars
 from fastapi.testclient import TestClient
 
 from stampbot.main import MAX_WEBHOOK_BODY_SIZE, _read_body_within_limit
-from stampbot.webhook_handler import webhook_handler
+from stampbot.webhook_handler import WebhookHandler, webhook_handler
+from tests.conftest import load_fixture
 
 
 def test_lifespan_startup_shutdown_configured():
@@ -659,11 +660,70 @@ def test_webhook_handler_exception(test_client: TestClient):
     assert response.json()["detail"] == "Internal server error"
 
 
-def _signed_ping(body: bytes) -> str:
+def _webhook_signature(body: bytes) -> str:
     """Return the GitHub signature header for a webhook body."""
     from stampbot.webhook_handler import webhook_handler
 
     return "sha256=" + hmac.new(webhook_handler.webhook_secret, body, hashlib.sha256).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("event", "fixture"),
+    [("pull_request", "pr_unlabeled_autoapprove"), ("issue_comment", "issue_comment_unapprove")],
+)
+@pytest.mark.parametrize(
+    ("states", "outcomes", "expected_status"),
+    [
+        (None, [], 500),
+        (["APPROVED", "APPROVED"], [False, True], 500),
+        (["APPROVED"], [True], 200),
+        (["DISMISSED"], [], 200),
+        ([], [], 200),
+    ],
+)
+def test_webhook_dismissal_status(test_client, event, fixture, states, outcomes, expected_status):
+    """Only completed revocations and no-ops should acknowledge an explicit dismissal."""
+    body = json.dumps(load_fixture(fixture)).encode()
+    with (
+        patch("stampbot.main.webhook_handler", WebhookHandler()),
+        patch("stampbot.webhook_handler.github_client") as github,
+        patch("stampbot.repo_policy.github_client", github),
+    ):
+        github.get_repo_file.return_value = None
+        github.user_has_permission.return_value = True
+        github.find_bot_approval_reviews.return_value = (
+            None if states is None else [{"id": i, "state": s} for i, s in enumerate(states, 1)]
+        )
+        github.dismiss_approval.side_effect = outcomes
+        response = test_client.post(
+            "/webhook",
+            content=body,
+            headers={"X-GitHub-Event": event, "X-Hub-Signature-256": _webhook_signature(body)},
+        )
+
+    assert response.status_code == expected_status
+    github.find_bot_approval_reviews.assert_called_once()
+    assert github.dismiss_approval.call_count == len(outcomes)
+    if expected_status == 500:
+        assert response.json() == {
+            "status": "error",
+            "message": "Failed to dismiss approvals",
+            "error_code": "dismiss_failed",
+        }
+    else:
+        assert response.json() == {"status": "success", "message": "Approvals dismissed"}
+
+
+def test_webhook_other_handler_errors_still_return_200(test_client: TestClient):
+    """Preserve the existing response for invalid event fields."""
+    body = b"{}"
+    response = test_client.post(
+        "/webhook",
+        content=body,
+        headers={"X-GitHub-Event": "pull_request", "X-Hub-Signature-256": _webhook_signature(body)},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"status": "error", "message": "Missing required fields"}
 
 
 def test_webhook_passes_delivery_id_to_handler(test_client: TestClient):
@@ -684,7 +744,7 @@ def test_webhook_passes_delivery_id_to_handler(test_client: TestClient):
                 "Content-Type": "application/json",
                 "X-GitHub-Event": "ping",
                 "X-GitHub-Delivery": delivery,
-                "X-Hub-Signature-256": _signed_ping(body),
+                "X-Hub-Signature-256": _webhook_signature(body),
             },
         )
 
@@ -711,7 +771,7 @@ def test_webhook_drops_malformed_delivery_id(test_client: TestClient, header: st
                 "Content-Type": "application/json",
                 "X-GitHub-Event": "ping",
                 "X-GitHub-Delivery": header,
-                "X-Hub-Signature-256": _signed_ping(body),
+                "X-Hub-Signature-256": _webhook_signature(body),
             },
         )
 

@@ -937,6 +937,122 @@ async def test_issue_comment_unapprove(webhook_handler, mock_github_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("comment", [None, {}, {"body": None}])
+async def test_chatops_requires_comment_text(
+    webhook_handler, mock_github_client, sample_comment_payload, comment
+):
+    sample_comment_payload["comment"] = comment
+    result = await webhook_handler.handle_event("issue_comment", sample_comment_payload)
+    assert result["status"] == "ignored"
+    assert not mock_github_client.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["issue_comment", "pull_request_review_comment"])
+@pytest.mark.parametrize("action", ["edited", "deleted", None])
+async def test_chatops_requires_created(
+    webhook_handler, mock_github_client, sample_comment_payload, event, action
+):
+    payload = sample_comment_payload
+    if event == "pull_request_review_comment":
+        payload["pull_request"] = {"number": payload.pop("issue")["number"]}
+    if action is None:
+        del payload["action"]
+    else:
+        payload["action"] = action
+
+    result = await webhook_handler.handle_event(event, payload)
+
+    assert result["status"] == "ignored"
+    assert not mock_github_client.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["sender", "author"])
+@pytest.mark.parametrize(
+    "account",
+    [
+        None,
+        {"login": "testuser"},
+        {"id": 42},
+        {"id": 42, "login": "someone-else"},
+        {"id": 123, "login": "testuser"},
+    ],
+)
+async def test_chatops_requires_matching_identity(
+    webhook_handler, mock_github_client, sample_comment_payload, field, account
+):
+    payload = sample_comment_payload
+    if field == "sender":
+        payload["sender"] = account
+    else:
+        payload["comment"]["user"] = account
+
+    result = await webhook_handler.handle_event("issue_comment", payload)
+
+    assert result["status"] == "ignored"
+    assert not mock_github_client.mock_calls
+
+
+@pytest.mark.asyncio
+async def test_chatops_checks_sender_permission(
+    webhook_handler, mock_github_client, sample_comment_payload
+):
+    payload = sample_comment_payload
+    payload["sender"] = {"login": "Helper[bot]", "id": 42, "type": "Bot"}
+    payload["comment"]["user"] = {"login": "helper[bot]", "id": 42, "type": "Bot"}
+    payload["comment"]["performed_via_github_app"] = {"id": 54321}
+    payload["comment"]["body"] = "@STAMPBOT\tApprove  \r\nThanks for the review."
+
+    result = await webhook_handler.handle_event("issue_comment", payload)
+
+    assert result["status"] == "success"
+    mock_github_client.user_has_permission.assert_called_once_with(
+        12345, "owner/repo", "Helper[bot]", "maintain"
+    )
+
+
+@pytest.mark.asyncio
+async def test_chatops_ignores_own_app(webhook_handler, mock_github_client, sample_comment_payload):
+    payload = sample_comment_payload
+    payload["comment"]["body"] = "@stampbot help"
+    payload["comment"]["performed_via_github_app"] = {"id": 12345}
+
+    with patch("stampbot.webhook_handler.settings.app_id", "12345"):
+        result = await webhook_handler.handle_event("issue_comment", payload)
+
+    assert result["status"] == "ignored"
+    assert not mock_github_client.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Please use @stampbot approve",
+        "@stampbot approve is an example",
+        "> @stampbot unapprove",
+        "`@stampbot approve`",
+        "```\n@stampbot help\n```",
+        "    @stampbot approve",
+        "@stampbot\napprove",
+        "@stampbot approve-later",
+        "First line\n@stampbot approve",
+    ],
+)
+async def test_chatops_requires_standalone_first_line(
+    webhook_handler, mock_github_client, sample_comment_payload, body
+):
+    payload = sample_comment_payload
+    payload["comment"]["body"] = body
+
+    result = await webhook_handler.handle_event("issue_comment", payload)
+
+    assert result["status"] == "ignored"
+    assert not mock_github_client.mock_calls
+
+
+@pytest.mark.asyncio
 async def test_issue_comment_no_bot_mention(webhook_handler, mock_github_client):
     """Test comment without bot mention is ignored."""
     payload = load_fixture("issue_comment_no_bot_mention")
@@ -1486,8 +1602,9 @@ async def test_pull_request_review_comment_event(webhook_handler, mock_github_cl
         },
         "comment": {
             "body": "@stampbot approve",
-            "user": {"login": "testuser"},
+            "user": {"login": "testuser", "id": 42},
         },
+        "sender": {"login": "testuser", "id": 42},
         "repository": {
             "full_name": "owner/repo",
         },
@@ -1511,8 +1628,9 @@ async def test_pr_comment_from_pull_request_payload(webhook_handler, mock_github
         },
         "comment": {
             "body": "@stampbot approve",
-            "user": {"login": "testuser"},
+            "user": {"login": "testuser", "id": 42},
         },
+        "sender": {"login": "testuser", "id": 42},
         "repository": {
             "full_name": "owner/repo",
         },
@@ -1536,8 +1654,9 @@ async def test_pr_comment_missing_fields(webhook_handler, mock_github_client):
         },
         "comment": {
             "body": "@stampbot approve",
-            "user": {"login": "testuser"},
+            "user": {"login": "testuser", "id": 42},
         },
+        "sender": {"login": "testuser", "id": 42},
         "repository": {
             "full_name": "owner/repo",
         },
@@ -1561,8 +1680,9 @@ async def test_pr_comment_no_command_after_mention(webhook_handler, mock_github_
         },
         "comment": {
             "body": "@stampbot",  # No command after mention
-            "user": {"login": "testuser"},
+            "user": {"login": "testuser", "id": 42},
         },
+        "sender": {"login": "testuser", "id": 42},
         "repository": {
             "full_name": "owner/repo",
         },
@@ -1652,8 +1772,9 @@ async def test_pr_comment_not_pr_error(webhook_handler, mock_github_client):
         "action": "created",
         "comment": {
             "body": "@stampbot approve",
-            "user": {"login": "testuser"},
+            "user": {"login": "testuser", "id": 42},
         },
+        "sender": {"login": "testuser", "id": 42},
         "repository": {
             "full_name": "owner/repo",
         },

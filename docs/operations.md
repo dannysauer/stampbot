@@ -4,6 +4,28 @@ Use this runbook when Stampbot is unhealthy, unready, or not changing a review
 as expected. Keep one GitHub delivery ID throughout an investigation so logs,
 responses, and metrics describe the same input.
 
+## Upgrade from Stampbot 2.x to 3.x
+
+Before rolling out version 3, update callers and policies while 2.x is
+still running. The following forms work on both versions.
+
+1. Send a new comment with the command alone at the start of the first
+   line. Move explanations to the next line. Send a new comment to repeat a
+   command. Preserve GitHub's sender and comment author IDs and logins in
+   any webhook relay.
+2. Check the service defaults and every organization and repository
+   `stampbot.toml`. Use unquoted TOML booleans for `auto_approve_on_label`,
+   `reapprove`, and `chatops_enabled`. Use arrays of nonblank strings for
+   labels and commands. Keep each label list within 100 entries, including
+   duplicates. An invalid setting stops automation for the affected scope.
+3. Treat HTTP 500 with `error_code` of `dismiss_failed` as an incomplete
+   dismissal. Check the current reviews and fix the API error before
+   redelivery. Stampbot does not schedule a retry.
+
+Check a new help command and a normal label-driven review in a test
+repository before expanding the rollout. If necessary, [roll back](#roll-back)
+the application while keeping the updated commands and policies.
+
 ## Check the process
 
 Set the public origin, then check liveness and readiness separately:
@@ -50,10 +72,13 @@ Tempo.
 | `401` | The signature is missing or invalid. | Compare the App webhook secret with the runtime Secret. |
 | `413` | The body exceeds 1 MiB, by its `Content-Length` or by the bytes read. | Save only the delivery metadata and report a reproducible case. |
 | `503` | One or more App credentials are missing. | Check App ID, private key, and webhook secret. |
-| `500` | The handler raised unexpectedly. | Find the sanitized exception for the delivery window. |
+| `500`, `dismiss_failed` | Stampbot could not list reviews or dismiss every active approval. | Check the pull request timeline and matching logs. |
+| Other `500` | The handler raised unexpectedly. | Find the sanitized exception for the delivery window. |
 
-After correcting one cause, redeliver the same event. Changing the payload at
-the same time makes the result harder to compare.
+Stampbot does not schedule a retry. Before manually redelivering a failed
+dismissal, confirm that the request still applies. Redelivery acts on all
+currently active Stampbot approvals, including newer ones. After redelivery,
+check that the intended approvals are dismissed on the pull request timeline.
 
 ## Check credentials and setup
 
@@ -186,10 +211,10 @@ most 256 title characters. A timeout or engine error never creates an approval.
 
 | Symptom | Check |
 | --- | --- |
-| `@stampbot help` does nothing | The comment belongs to a pull request and its webhook reached Stampbot. |
+| `@stampbot help` does nothing | Put the command alone on the first line of a new pull request comment. Check that its webhook reached Stampbot. |
 | Approve or unapprove is forbidden | The commenter meets `chatops_required_permission`. |
 | The command is unknown | Its word appears in `approve_commands` or `unapprove_commands`. |
-| A custom command is cut short | Commands contain one `\w+` word; avoid spaces and hyphens. |
+| A custom command is ignored | Use one word containing only letters, digits and underscores. |
 | A long comment is ignored | Retry below 65,536 characters. |
 | ChatOps ignores label filters | This is intentional; repository permission authorizes ChatOps. |
 
