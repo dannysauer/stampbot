@@ -2,8 +2,8 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "https://github.com/dannysauer/stampbot/.openvex.json",
   "author": "Danny Sauer <github@dannysauer.com>",
-  "timestamp": "2026-12-19T04:09:37Z",
-  "version": 48,
+  "timestamp": "2026-12-19T15:27:41Z",
+  "version": 49,
   "statements": [
     {
       "vulnerability": {
@@ -937,6 +937,36 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The runtime image contains only C, C.utf8 and POSIX locales. None selects CP1255 or CP1258. Stampbot does not install or select additional locales. The Image Contents check verifies the installed locale list. Reassess this statement for customized images or mounted locale data."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-154739",
+        "name": "CVE-2026-154739",
+        "description": "SQLite FTS5 full-text query processing"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libsqlite3-0"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The Python slim base includes libsqlite3 for CPython's optional sqlite3 module. Stampbot uses GitHub for repository data and caches policy in memory. It opens no SQLite database and runs no FTS5 queries. The packaged application and virtual environment contain no SQLite imports or FTS5 references. Reassess if a runtime dependency starts using SQLite."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-154740",
+        "name": "CVE-2026-154740",
+        "description": "SQLite FTS5 prefix list processing"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libsqlite3-0"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The Python slim base includes libsqlite3 for CPython's optional sqlite3 module. Stampbot uses GitHub for repository data and caches policy in memory. It opens no SQLite database and runs no FTS5 queries. The packaged application and virtual environment contain no SQLite imports or FTS5 references. Reassess if a runtime dependency starts using SQLite."
     }
   ]
 }
