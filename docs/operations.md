@@ -4,27 +4,112 @@ Use this runbook when Stampbot is unhealthy, unready, or not changing a review
 as expected. Keep one GitHub delivery ID throughout an investigation so logs,
 responses, and metrics describe the same input.
 
+## Upgrade from Stampbot 1.12.7
+
+Chart 0.14.8 runs Stampbot 1.12.7 by default. If you're moving to 3.x,
+you can check the author filter separately by deploying 2.1.0 first
+(chart 1.1.0). This intermediate step is optional.
+
+Stampbot 1.12.7 reads `allowed_users` and `allowed_teams`. It ignores
+`allowed_authors`. If a policy relies on that key alone, an older replica
+won't apply the restriction. Keep the older keys through the rollout and
+for as long as you might roll back to 1.12.7.
+
+For example, to limit label approvals to PRs opened by Renovate, use
+this line in the existing policy during the transition.
+
+```toml
+allowed_users = ["renovate[bot]"]
+```
+
+Keep any other intended users and teams. In 2.x and 3.x, setting any author
+key in a file replaces all service defaults for authors. Check the
+[effective policy](#inspect-repository-policy) and verify an eligible PR
+and an ineligible PR in a test repository. The filter checks the person or
+App that opened the PR. ChatOps has its own permission check.
+
+Once every replica and rollback target runs 2.x or later, you can
+[move the entries to `allowed_authors`](repository-policy.md#author-entries).
+If you're continuing to 3.x, complete the checks below.
+
 ## Upgrade from Stampbot 2.x to 3.x
 
-Before rolling out version 3, update callers and policies while 2.x is
-still running. The following forms work on both versions.
+Prepare callers and policy files while 2.x is still running. The updated
+forms work on both versions, so you can keep them if you roll back.
+Record the current image, deployment revision and values before changing
+the service. Have a test repository ready with automatic merging disabled.
 
-1. Send a new comment with the command alone at the start of the first
-   line. Move explanations to the next line. Send a new comment to repeat a
-   command. Preserve GitHub's sender and comment author IDs and logins in
-   any webhook relay.
-2. Check the service defaults and every organization and repository
-   `stampbot.toml`. Use unquoted TOML booleans for `auto_approve_on_label`,
-   `reapprove`, and `chatops_enabled`. Use arrays of nonblank strings for
-   labels and commands. Keep each label list within 100 entries, including
-   duplicates. An invalid setting stops automation for the affected scope.
-3. Treat HTTP 500 with `error_code` of `dismiss_failed` as an incomplete
-   dismissal. Check the current reviews and fix the API error before
-   redelivery. Stampbot does not schedule a retry.
+### Update comments and webhook relays
 
-Check a new help command and a normal label-driven review in a test
-repository before expanding the rollout. If necessary, [roll back](#roll-back)
-the application while keeping the updated commands and policies.
+Check scripts and comment templates as well as instructions for reviewers.
+In 2.x this comment can request an approval. In 3.x Stampbot ignores it.
+
+```text
+@stampbot approve after checking the build
+```
+
+Post a new comment with the command alone on the first line, starting at
+the left margin. Put the explanation on the next line.
+
+```text
+@stampbot approve
+I checked the build.
+```
+
+Editing a comment won't run the command. This applies to both PR
+conversation and review comments. If you relay webhooks, preserve the signed
+body. The sender and comment author must match by GitHub ID and login.
+See [ChatOps](reference.md#chatops) for custom command rules.
+
+### Validate the settings that each repository inherits
+
+Check the service's [policy defaults](service-settings.md#service-wide-policy-defaults),
+then [validate each policy file](#inspect-repository-policy) with the target
+version. Include the organization's `.github` repository. An invalid policy
+stops automation for the repositories that use it.
+
+- Use unquoted `true` or `false` for `auto_approve_on_label`, `reapprove`
+  and `chatops_enabled`. For example, change `reapprove = "false"` to
+  `reapprove = false` if you want reapproval off.
+- Use arrays of nonblank strings for labels and commands. Empty arrays
+  are valid. An array containing an empty string is invalid.
+- Count `approval_labels` and `required_labels` separately. Each allows
+  100 entries, including duplicates. Remove duplicates before dropping
+  any distinct labels.
+
+Allow the configured policy cache interval to expire before testing edits
+on running replicas. The default is 300 seconds.
+
+### Prepare for incomplete dismissals
+
+Check how your webhook relay and alerts handle HTTP 500. If Stampbot can't
+complete an explicit dismissal, 3.x returns that status with
+`error_code` set to `dismiss_failed`. This can happen on label removal or
+an unapprove command. Stampbot doesn't schedule a retry.
+
+> [!WARNING]
+> Redelivering a dismissal can remove a newer approval. Check the current
+> reviews and whether the request still applies before you
+> [redeliver the event](#follow-one-github-delivery).
+
+### Deploy and verify
+
+1. [Verify the release](release-verification.md). Chart 2.0.0 defaults to
+   Stampbot 3.0.0. Check for image overrides before you
+   [upgrade the chart](../charts/stampbot/README.md#upgrade-the-release)
+   or [deploy to Cloud Run](deploy-gcp-cloudrun.md).
+2. [Check the process](#check-the-process) on every replica. Confirm
+   `GET /` reports the target version and `/ready` reports
+   `checks.configured` as `true`. Readiness alone doesn't prove that
+   GitHub can reach the App.
+3. In the test repository, send a new `@stampbot help` comment if ChatOps
+   is enabled. Expect a reply. If you use labels, add an approval label
+   to an eligible PR and confirm the review names the current commit.
+   Remove the label and confirm the review is dismissed.
+4. Stop if a policy fails to load, an expected review is missing or
+   an unexpected review appears. [Roll back](#roll-back) to the recorded
+   revision, then check existing reviews. Rolling back the service doesn't
+   undo reviews it already submitted.
 
 ## Check the process
 
@@ -137,28 +222,46 @@ event.
 
 ## Inspect repository policy
 
-Set the repository coordinates:
+Use Bash and an authenticated GitHub CLI with read access to the relevant
+repositories. Set the repository coordinates.
 
 ```bash
 OWNER=example-org
 REPOSITORY=example-repo
 ```
 
-Check both policy locations:
+Check the file revision in each location. For personal accounts, skip the
+second command. A successful lookup prints the file's Git object ID.
 
 ```bash
-gh api "repos/${OWNER}/${REPOSITORY}/contents/stampbot.toml" --jq .download_url
-gh api "repos/${OWNER}/.github/contents/stampbot.toml" --jq .download_url
+gh api "repos/${OWNER}/${REPOSITORY}/contents/stampbot.toml" --jq .sha
+gh api "repos/${OWNER}/.github/contents/stampbot.toml" --jq .sha
 ```
 
 The repository file wins. Stampbot checks the organization file only when the
 repository file is absent and the owner is an organization.
 
-Validate a downloaded file from a Stampbot source checkout. The script also
-checks that every team in `allowed_authors` belongs to `OWNER`:
+Check access before treating a `404` as an absent file. If neither file
+exists, inspect the [service defaults](service-settings.md#service-wide-policy-defaults).
+Otherwise, save the applicable file in a private temporary directory.
+At the prompt enter `.github` for an organization policy or press Enter
+for the repository's own file.
 
 ```bash
-POLICY_FILE=/path/to/stampbot.toml
+read -r -p "Repository containing the policy [${REPOSITORY}]: " SOURCE_REPO
+SOURCE_REPO=${SOURCE_REPO:-${REPOSITORY}}
+POLICY_DIR=$(mktemp -d) && POLICY_FILE="${POLICY_DIR}/stampbot.toml" &&
+  gh api -H 'Accept: application/vnd.github.raw+json' \
+    "repos/${OWNER}/${SOURCE_REPO}/contents/stampbot.toml" > "${POLICY_FILE}"
+```
+
+Stop if the download fails. An empty file would test the defaults instead.
+From the target Stampbot source checkout with its
+[development environment](../README.md#try-it-from-source) installed,
+run this check in the same shell. It validates the file and the team owner.
+It doesn't query GitHub for team membership.
+
+```bash
 .venv/bin/python - "${POLICY_FILE}" "${OWNER}" <<'PY'
 from pathlib import Path
 import sys
@@ -170,7 +273,7 @@ if not config.author_filter_from_defaults:
     config.author_filter_source = sys.argv[1]
 config.check_team_owner(sys.argv[2])
 for setting in config.deprecated_settings:
-    print(f"{setting} is deprecated; move its entries to allowed_authors")
+    print(f"{setting} is deprecated. Check the oldest rollback version before migrating.")
 print("stampbot.toml is valid")
 PY
 ```
@@ -179,6 +282,12 @@ A valid file prints `stampbot.toml is valid`. An invalid one ends with a
 `ValueError` that describes the problem. The script fills unset keys from this
 checkout's `settings.toml` defaults, which may differ from the deployed
 service's defaults.
+
+After checking the file, remove the temporary copy.
+
+```bash
+rm -- "${POLICY_FILE}" && rmdir -- "${POLICY_DIR}"
+```
 
 A missing policy file moves lookup to the next source. GitHub also returns a
 repository-level `404` when `OWNER/.github` doesn't exist or the App installation

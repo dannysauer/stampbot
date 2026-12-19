@@ -25,6 +25,11 @@ reviews as a person. That boundary is the point.
 Visit the [Stampbot project site](https://stampbot.github.io/) for the short
 version, or keep reading for a working setup.
 
+**Upgrading an existing installation?** Chart 2.0.0 runs Stampbot 3.0.0 by
+default. [Check your commands and policy files before upgrading](docs/operations.md#upgrade-from-stampbot-2x-to-3x).
+If you're on [1.12.7](docs/operations.md#upgrade-from-stampbot-1127),
+check the author filter first.
+
 ## Choose when Stampbot may approve
 
 Policy lives in `stampbot.toml` on the repository's default branch. This small

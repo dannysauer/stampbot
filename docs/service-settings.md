@@ -110,6 +110,11 @@ every repository outside that organization, and it's ignored in repositories
 owned by personal accounts. Put team rules in each organization's `.github`
 policy instead.
 
+In 3.x, use TOML booleans for `auto_approve_on_label`, `reapprove` and
+`chatops_enabled`. Each of `approval_labels` and `required_labels` accepts
+up to 100 entries. Label and command lists reject blank strings. Check
+[repository overrides](repository-policy.md#policy-lookup) too.
+
 The deprecated `allowed_users` and `allowed_teams` keys still work here and log
 a warning when Stampbot uses them.
 

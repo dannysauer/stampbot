@@ -33,7 +33,11 @@ can verify the attestations when you specify their types, but its `cosign tree`
 output doesn't discover these Open Container Initiative (OCI) referrers. Use
 Cosign 3.0.6 or newer for the guide as written.
 
-Set a known-complete app and chart pair:
+The commands below use a historical example. To verify the 3.0 release,
+set `APP_VERSION=3.0.0` and `CHART_VERSION=2.0.0` in the block below.
+For the preceding 2.x release use `APP_VERSION=2.1.0` and
+`CHART_VERSION=1.1.0`. Expect the selected versions in file names and
+chart metadata. Compare the tags with the commit for that release.
 
 ```bash
 set -euo pipefail

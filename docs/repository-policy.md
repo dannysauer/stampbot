@@ -123,17 +123,24 @@ there are instead.
 
 ### Migrating from `allowed_users` and `allowed_teams`
 
+If any instance still runs Stampbot 1.12.7, keep the older keys until
+[the 2.x rollout and rollback window are over](operations.md#upgrade-from-stampbot-1127).
+Stampbot 1.12.7 ignores `allowed_authors`.
+
 Both older keys still work. Stampbot merges their entries into
 `allowed_authors` and logs a warning naming the deprecated key each time it
 loads the policy. To migrate, move the entries and add the organization to bare
 team slugs:
 
 ```toml
-# Before
 allowed_users = ["renovate[bot]"]
 allowed_teams = ["release-team"]
+```
 
-# After
+Once every instance understands `allowed_authors`, replace those two lines
+with one entry.
+
+```toml
 allowed_authors = ["renovate[bot]", "@acme/release-team"]
 ```
 
