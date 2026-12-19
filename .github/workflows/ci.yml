@@ -685,6 +685,26 @@ jobs:
           "${IMAGE}"
           /usr/local/bin/python3 -I -B /src/.github/scripts/check_image_contents.py /dev/null
 
+      - name: Check runtime assumptions in OpenVEX
+        env:
+          IMAGE: ${{ needs.build-pr-image.outputs.image-id }}
+        run: |
+          docker run --pull=never --rm --network none --cap-drop ALL --read-only "${IMAGE}" sh -ec '
+            for tool in sqlite3 dpkg-source; do
+              if command -v "$tool"; then
+                echo "Review OpenVEX for newly installed $tool" >&2
+                exit 1
+              fi
+            done
+            locales=$(locale -a)
+            for name in $locales; do
+              case "$name" in
+                C|C.utf8|C.UTF-8|POSIX) ;;
+                *) echo "Review OpenVEX for additional locale $name" >&2; exit 1 ;;
+              esac
+            done
+          '
+
   scheduled-security-scan:
     name: Scheduled Security Scan
     runs-on: ubuntu-latest

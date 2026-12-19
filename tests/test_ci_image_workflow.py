@@ -65,7 +65,9 @@ def test_pr_checks_use_one_local_archive() -> None:
             for step in JOBS[job]["steps"]
         )
     checks = [s for s in JOBS["image-contents"]["steps"] if "docker run" in s.get("run", "")]
-    assert len(checks) == 2
+    assert len(checks) == 3
+    assert "sqlite3 dpkg-source" in checks[-1]["run"]
+    assert "locale -a" in checks[-1]["run"]
     for check in checks:
         assert check["env"]["IMAGE"] == "${{ needs.build-pr-image.outputs.image-id }}"
         assert "--pull=never" in check["run"]
