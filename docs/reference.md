@@ -110,6 +110,15 @@ counts events served from that cache; a cache hit creates no
 See the [repository policy reference](repository-policy.md#policy-keys) for every
 field and validation rule.
 
+## Approval commit
+
+Stampbot submits each approval with an explicit commit ID. Label decisions use
+the head SHA from the pull request event. ChatOps reads the head from GitHub
+when processing the command. If the SHA is unavailable or the pull request has
+already moved to another head when Stampbot checks before submission, approval
+fails. A push during submission cannot change the commit ID in the review
+request. Configure branch rules to dismiss stale approvals on new commits.
+
 ## Label-driven approval
 
 `auto_approve_on_label` controls the behavior below.
@@ -215,6 +224,8 @@ HTTP listener. ServiceMonitor selects only the metrics Service.
 HTTP metrics use the matched FastAPI route template as `endpoint`. Unmatched
 requests share `unmatched`. A method-not-allowed response uses its matching
 route template and status `405`. Raw URL paths do not become labels.
+The `method` label preserves GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS,
+TRACE and CONNECT. All other methods share `OTHER`.
 
 ## OpenTelemetry
 

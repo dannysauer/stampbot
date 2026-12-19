@@ -140,6 +140,9 @@ celerybeat.pid
 *.sage.py
 
 # Environments
+.secrets.toml
+*.pem
+*.key
 .env
 .envrc
 .venv

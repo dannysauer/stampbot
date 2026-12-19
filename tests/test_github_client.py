@@ -8,6 +8,7 @@ from unittest.mock import Mock, PropertyMock, call, patch
 
 import pytest
 from github.GithubException import GithubException
+from github.PullRequest import PullRequest
 from github.Repository import Repository
 
 from stampbot.github_client import TeamLookup
@@ -596,7 +597,7 @@ class TestApprovePR:
     """Tests for approve_pr method."""
 
     def test_approve_pr_success(self):
-        """Test successful PR approval."""
+        """Check the review request PyGithub actually sends, including the commit ID."""
         with (
             patch("stampbot.github_client.is_configured", return_value=True),
             patch("stampbot.github_client.settings") as mock_settings,
@@ -615,11 +616,17 @@ class TestApprovePR:
             mock_integration.get_access_token.return_value = mock_token
             mock_integration_cls.return_value = mock_integration
 
-            mock_pr = Mock()
-            mock_repo = Mock()
-            mock_repo.get_pull.return_value = mock_pr
             mock_github = Mock()
-            mock_github.get_repo.return_value = mock_repo
+            head_sha = "a" * 40
+            pr_url = "/repos/owner/repo/pulls/42"
+            mock_github.get_repo.return_value.get_pull.return_value = PullRequest(
+                mock_github.requester,
+                {},
+                {"url": pr_url, "head": {"sha": head_sha}},
+                completed=True,
+            )
+            request = mock_github.requester.requestJsonAndCheck
+            request.return_value = ({}, {"commit_id": head_sha})
             mock_github.get_rate_limit.return_value = Mock(core=Mock(remaining=4500, limit=5000))
             mock_github_cls.return_value = mock_github
 
@@ -629,10 +636,31 @@ class TestApprovePR:
             from stampbot.github_client import GitHubAppClient
 
             client = GitHubAppClient()
-            result = client.approve_pr(123456, "owner/repo", 42)
+            result = client.approve_pr(123456, "owner/repo", 42, head_sha=head_sha)
 
             assert result is True
-            mock_pr.create_review.assert_called_once()
+            request.assert_called_once_with(
+                "POST",
+                f"{pr_url}/reviews",
+                input={
+                    "commit_id": head_sha,
+                    "event": "APPROVE",
+                    "body": "Auto-approved by Stampbot",
+                    "comments": [],
+                },
+            )
+
+    @pytest.mark.parametrize("current_head", ["b" * 40, None])
+    def test_approve_pr_requires_matching_head(self, current_head):
+        """Skip submission if the PR head has changed or is unavailable."""
+        from stampbot.github_client import GitHubAppClient
+
+        client = GitHubAppClient()
+        with patch.object(client, "_get_installation_client") as get_client:
+            pr = get_client.return_value.get_repo.return_value.get_pull.return_value
+            pr.head.sha = current_head
+            assert client.approve_pr(123456, "owner/repo", 42, head_sha="a" * 40) is False
+            pr.create_review.assert_not_called()
 
     def test_approve_pr_failure(self):
         """Test PR approval failure."""
@@ -655,6 +683,7 @@ class TestApprovePR:
             mock_integration_cls.return_value = mock_integration
 
             mock_pr = Mock()
+            mock_pr.head.sha = "a" * 40
             mock_pr.create_review.side_effect = Exception("API Error")
             mock_repo = Mock()
             mock_repo.get_pull.return_value = mock_pr
@@ -668,9 +697,10 @@ class TestApprovePR:
             from stampbot.github_client import GitHubAppClient
 
             client = GitHubAppClient()
-            result = client.approve_pr(123456, "owner/repo", 42)
+            result = client.approve_pr(123456, "owner/repo", 42, head_sha="a" * 40)
 
             assert result is False
+            mock_pr.create_review.assert_called_once()
 
 
 class TestGetPRHeadSHA:

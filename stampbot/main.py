@@ -60,6 +60,9 @@ MAX_WEBHOOK_BODY_SIZE = 1024 * 1024  # 1MB - GitHub webhooks are typically much 
 MAX_DELIVERY_ID_LENGTH = 64
 DELIVERY_ID_PATTERN = re.compile(r"[A-Za-z0-9-]+")
 UNMATCHED_ENDPOINT = "unmatched"
+METRIC_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE", "CONNECT"}
+)
 SETUP_HTML_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": (
@@ -239,7 +242,7 @@ async def metrics_middleware(request: Request, call_next: Any) -> Response:
     Returns:
         HTTP response from downstream handler.
     """
-    method = request.method
+    method = request.method if request.method in METRIC_METHODS else "OTHER"
     endpoint = _metric_endpoint_label(request)
 
     # Track in-progress requests
