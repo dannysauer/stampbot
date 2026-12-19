@@ -3,6 +3,22 @@ from pathlib import Path
 ROOT = Path(__file__).parents[1]
 APP_WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 CHART_WORKFLOW = (ROOT / ".github/workflows/chart-release.yml").read_text(encoding="utf-8")
+DEPLOY_WORKFLOW = (ROOT / ".github/workflows/deploy-cloudrun.yml").read_text(encoding="utf-8")
+
+
+def test_cloud_run_verifies_the_release_before_authenticating() -> None:
+    assert "image_digest: ${{ steps.build.outputs.digest }}" in APP_WORKFLOW
+    assert "needs.build-and-publish-image.outputs.image_digest" in APP_WORKFLOW
+    verification, deployment = DEPLOY_WORKFLOW.split("- name: Authenticate to Google Cloud")
+    assert '"repos/$REPOSITORY/commits/refs/tags/v$version"' in verification
+    assert '"$digest" == "$BUILD_DIGEST"' in verification
+    assert '"$digest" == "$mirror_digest"' in verification
+    assert "for predicate in spdxjson openvex" in verification
+    assert 'cosign verify-attestation --type "$predicate"' in verification
+    assert "/.github/workflows/release.yml@refs/heads/main" in verification
+    assert '--certificate-github-workflow-sha "$revision"' in verification
+    assert 'echo "image=$mirror@$digest"' in verification
+    assert "image: ${{ steps.verified.outputs.image }}" in deployment
 
 
 def test_only_orchestrator_has_an_automatic_push_trigger() -> None:

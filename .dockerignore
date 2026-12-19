@@ -14,6 +14,7 @@
 **/.gitignore
 **/.dockerignore
 **/.env
+**/.secrets.toml
 **/.venv
 **/venv
 **/env

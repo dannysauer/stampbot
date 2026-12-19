@@ -269,9 +269,9 @@ explains why mounted secrets behave differently.
 > surface is unacceptable, put a path-aware gateway in front of Stampbot and
 > restrict service ingress so clients can't bypass it.
 
-The checked-in workflow deploys a version tag, not a digest. Resolve the
-verified GHCR image and Docker Hub mirror now. The two registry indexes must be
-identical before you continue:
+The workflow deploys a verified digest. Resolve the verified GHCR image and
+Docker Hub mirror now. The two registry indexes must be identical before
+you continue.
 
 ```bash
 EXPECTED_INDEX_DIGEST="$(
@@ -472,9 +472,12 @@ gh run watch "${RUN_ID}" \
   --exit-status
 ```
 
-The workflow authenticates through federation and deploys
-`docker.io/stampbot/stampbot:${APP_VERSION}`. It doesn't rewrite the service's
-runtime identity, secret bindings, or environment variables.
+Before authenticating to Google, the workflow checks that the GHCR and
+Docker Hub indexes agree and verifies both SPDX and OpenVEX attestations on
+GHCR against the release workflow on `main` and the tagged commit. Automatic
+releases also compare the index with the build output. The workflow then
+deploys `docker.io/stampbot/stampbot@${EXPECTED_INDEX_DIGEST}`. It preserves
+the service's runtime identity, secret bindings, and environment variables.
 
 Resolve the Docker Hub tag again. It must still match the approved GHCR index.
 Then compare the new revision with the approved index or its `linux/amd64`

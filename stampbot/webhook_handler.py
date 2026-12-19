@@ -79,8 +79,9 @@ class PullRequestEvent:
     @property
     def head_sha(self) -> str | None:
         """Current head commit, when GitHub included it."""
-        sha = self.pr.get("head", {}).get("sha")
-        return str(sha) if sha else None
+        head = self.pr.get("head")
+        sha = head.get("sha") if isinstance(head, dict) else None
+        return sha if isinstance(sha, str) and sha else None
 
 
 class WebhookHandler:
@@ -1017,8 +1018,9 @@ class WebhookHandler:
         pr_number: int,
         comment: str,
         trigger_type: str,
+        *,
+        head_sha: str | None,
         skip_existing_check: bool = False,
-        head_sha: str | None = None,
     ) -> bool:
         """Approve a PR and track metrics.
 
@@ -1036,8 +1038,8 @@ class WebhookHandler:
             pr_number: PR number
             comment: Approval comment
             trigger_type: What triggered the approval (label, chatops)
+            head_sha: Evaluated PR head SHA, required to submit an approval
             skip_existing_check: Whether to skip duplicate active approval detection
-            head_sha: Current PR head SHA, used to distinguish stale approvals
 
         Returns:
             True if successful (or already approved)
@@ -1050,6 +1052,14 @@ class WebhookHandler:
                 "approval.trigger_type": trigger_type,
             },
         ) as span:
+            if not head_sha:
+                logger.warning("Missing head SHA for PR #%d in %s", pr_number, repo_full_name)
+                pr_approvals_total.labels(trigger_type=trigger_type, status="failure").inc()
+                errors_total.labels(error_type="approval_failed").inc()
+                add_span_attributes(span, {"approval.result": "missing_head"})
+                set_span_error(span, ValueError("Missing pull request head SHA"))
+                return False
+
             if not skip_existing_check:
                 reviews = await run_in_threadpool(
                     github_client.find_bot_approval_reviews,
@@ -1097,6 +1107,7 @@ class WebhookHandler:
                 repo_full_name,
                 pr_number,
                 comment,
+                head_sha=head_sha,
             )
 
             duration = time.time() - start_time

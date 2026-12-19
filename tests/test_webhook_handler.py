@@ -96,6 +96,7 @@ async def test_pr_opened_with_autoapprove_label(webhook_handler, mock_github_cli
         "octocat/hello-world",  # repo
         42,  # pr_number
         "Auto-approved by Stampbot (label: autoapprove)",
+        head_sha=payload["pull_request"]["head"]["sha"],
     )
 
 
@@ -297,23 +298,17 @@ def test_active_approvals_for_head_proven_only(webhook_handler, reviews, head_sh
 
 
 @pytest.mark.asyncio
-async def test_chatops_approve_without_head_skips_duplicate_cleanup(
-    webhook_handler, mock_github_client
-):
-    """Test no dismissal happens when the head is unknown, even with several approvals."""
-    payload = load_fixture("issue_comment_approve")
-    mock_github_client.get_pr_head_sha.return_value = None
-    mock_github_client.find_bot_approval_reviews.side_effect = [
-        [],
-        [
-            {"id": 1, "state": "APPROVED", "commit_id": "a"},
-            {"id": 2, "state": "APPROVED", "commit_id": "b"},
-        ],
-    ]
+@pytest.mark.parametrize("head", [None, {}, {"sha": ""}, {"sha": 123}])
+async def test_label_approve_without_head_fails_closed(webhook_handler, mock_github_client, head):
+    """A missing webhook head must not be replaced with a later commit."""
+    payload = load_fixture("pr_labeled_autoapprove")
+    payload["pull_request"]["head"] = head
 
-    result = await webhook_handler.handle_event("issue_comment", payload)
+    result = await webhook_handler.handle_event("pull_request", payload)
 
-    assert result["status"] == "success"
+    assert result["status"] == "error"
+    mock_github_client.approve_pr.assert_not_called()
+    mock_github_client.get_pr_head_sha.assert_not_called()
     mock_github_client.dismiss_approval.assert_not_called()
 
 
@@ -566,6 +561,8 @@ async def test_pr_synchronize_reapprove_enabled_for_stale_review(
 
     assert result["status"] == "success"
     mock_github_client.approve_pr.assert_called_once()
+    expected_head = payload["pull_request"]["head"]["sha"]
+    assert mock_github_client.approve_pr.call_args.kwargs["head_sha"] == expected_head
 
 
 @pytest.mark.asyncio
@@ -848,6 +845,7 @@ async def test_issue_comment_approve(webhook_handler, mock_github_client):
     assert result["status"] == "success"
     assert "approved" in result["message"].lower()
     mock_github_client.approve_pr.assert_called_once()
+    assert mock_github_client.approve_pr.call_args.kwargs["head_sha"] == "current-head"
     mock_github_client.user_has_permission.assert_called_once()
 
 
@@ -886,21 +884,17 @@ async def test_issue_comment_approve_refreshes_stale_approval(webhook_handler, m
 
 
 @pytest.mark.asyncio
-async def test_issue_comment_approve_without_head_uses_any_active_approval(
-    webhook_handler, mock_github_client
-):
-    """Test the existing-approval check falls back to any active review when the head is unknown."""
+async def test_issue_comment_approve_without_head_fails_closed(webhook_handler, mock_github_client):
+    """An unavailable PR head prevents approval and duplicate cleanup."""
     payload = load_fixture("issue_comment_approve")
     mock_github_client.get_pr_head_sha.return_value = None
-    mock_github_client.find_bot_approval_reviews.return_value = [
-        {"id": 4242, "state": "APPROVED", "commit_id": "whatever"}
-    ]
 
     result = await webhook_handler.handle_event("issue_comment", payload)
 
-    assert result["status"] == "success"
-    mock_github_client.find_bot_approval_reviews.assert_called_once()
+    assert result["status"] == "error"
+    mock_github_client.find_bot_approval_reviews.assert_not_called()
     mock_github_client.approve_pr.assert_not_called()
+    mock_github_client.dismiss_approval.assert_not_called()
 
 
 @pytest.mark.asyncio

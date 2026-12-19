@@ -107,6 +107,7 @@ jobs:
       packages: write
       id-token: write  # For keyless signing with cosign/Sigstore
     outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
       release_asset_hashes: ${{ steps.provenance-subjects.outputs.hashes }}
       release_id: ${{ steps.create-release.outputs.id }}
       release_upload_url: ${{ steps.create-release.outputs.upload_url }}
@@ -382,6 +383,7 @@ jobs:
     uses: ./.github/workflows/deploy-cloudrun.yml
     with:
       image_tag: ${{ needs.determine-version.outputs.version }}
+      image_digest: ${{ needs.build-and-publish-image.outputs.image_digest || 'missing' }}
     secrets:
       GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
       GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}

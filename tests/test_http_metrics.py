@@ -148,6 +148,17 @@ def test_setup_routes_keep_distinct_static_labels(
     ]
 
 
+def test_extension_methods_share_a_metric_label(
+    routed_app: FastAPI,
+    http_metric_spies: dict[str, MagicMock],
+) -> None:
+    """Keep the method dimension bounded without changing routing."""
+    response = TestClient(routed_app).request("PROPFIND", "/method-specific", content=b"data")
+    assert response.status_code == 405
+    for metric in http_metric_spies.values():
+        assert {record.kwargs["method"] for record in metric.labels.call_args_list} == {"OTHER"}
+
+
 def test_method_not_allowed_uses_matching_route_template(
     routed_app: FastAPI,
     http_metric_spies: dict[str, MagicMock],

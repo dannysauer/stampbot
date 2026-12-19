@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from cachetools import TTLCache
 from github import Auth, Github, GithubIntegration
+from github.Commit import Commit
 from github.ContentFile import ContentFile
 from github.GithubException import GithubException
 from github.Repository import Repository
@@ -421,14 +422,17 @@ class GitHubAppClient:
         repo_full_name: str,
         pr_number: int,
         comment: str = "Auto-approved by Stampbot",
+        *,
+        head_sha: str,
     ) -> bool:
-        """Approve a pull request.
+        """Approve only the pull request head that Stampbot evaluated.
 
         Args:
             installation_id: GitHub App installation ID
             repo_full_name: Repository full name (owner/repo)
             pr_number: Pull request number
             comment: Review comment
+            head_sha: Evaluated commit SHA, which must still match the PR head
 
         Returns:
             True if successful, False otherwise
@@ -448,8 +452,13 @@ class GitHubAppClient:
                 repo = client.get_repo(repo_full_name)
                 pr = repo.get_pull(pr_number)
 
-                # Create approval review
+                if not head_sha or pr.head.sha != head_sha:
+                    raise ValueError("Cannot approve a missing or changed pull request head")
+
+                # PyGithub sends commit.sha as commit_id. Supply it directly so
+                # a push after the check cannot move the review to another head.
                 pr.create_review(
+                    commit=Commit(client.requester, attributes={"sha": head_sha}, completed=True),
                     body=comment,
                     event="APPROVE",
                 )
