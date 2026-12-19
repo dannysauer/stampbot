@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up tools
-        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: true
 
@@ -38,7 +38,7 @@ jobs:
         run: poetry export -f requirements.txt -o requirements.txt --only main
 
       - name: Upload generated files
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: requirements-${{ github.sha }}
           path: |
@@ -59,7 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: Download this run's output outside the checkout
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: requirements-${{ github.sha }}
           path: ${{ runner.temp }}/generated
@@ -98,7 +98,7 @@ jobs:
       - name: Generate app token
         if: steps.commit.outputs.changed == 'true'
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ vars.AUTOMATION_ID }}
           private-key: ${{ secrets.AUTOMATION_SECRET }}
