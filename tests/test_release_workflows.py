@@ -1,9 +1,37 @@
+import shlex
+import shutil
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).parents[1]
 APP_WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 CHART_WORKFLOW = (ROOT / ".github/workflows/chart-release.yml").read_text(encoding="utf-8")
 DEPLOY_WORKFLOW = (ROOT / ".github/workflows/deploy-cloudrun.yml").read_text(encoding="utf-8")
+
+
+def test_release_notes_include_scoped_and_breaking_subjects() -> None:
+    awk = shutil.which("awk")
+    assert awk is not None
+    for workflow in (APP_WORKFLOW, CHART_WORKFLOW):
+        [line] = [s for s in workflow.splitlines() if "COMMITS=$(git log" in s]
+        assert "--format='%s'" in line
+        command = shlex.split(line.split(" | ", 1)[1].removesuffix(")"))
+        program = '$0 ~ ("^" type "([(][^)]*[)])?!?:") { print "- " $0 }'
+        assert command == ["awk", "-v", "type=$type", program]
+        sample = "fix: one\nfix(api): two\nfix!: three\nfix(api)!: four\nfeat: five\nprefix: six\n"
+        result = subprocess.run(  # noqa: S603 - fixed test program and synthetic subjects.
+            [awk, "-v", "type=fix", program],
+            input=sample,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.splitlines() == [
+            "- fix: one",
+            "- fix(api): two",
+            "- fix!: three",
+            "- fix(api)!: four",
+        ]
 
 
 def test_cloud_run_verifies_the_release_before_authenticating() -> None:

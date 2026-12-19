@@ -65,9 +65,13 @@ constant time.
 | `401` | The signature is missing or does not match. |
 | `413` | The declared body exceeds 1 MiB, or the bytes read pass 1 MiB. Stampbot stops buffering at that point; the server drains and discards the rest of the request. |
 | `503` | At least one App credential is missing. |
-| `500` | The handler raised an unhandled exception. |
+| `500` | An explicit dismissal failed or the handler raised an unhandled exception. |
 
-A handler-level error remains an HTTP `200` unless the handler raises.
+When label removal or a ChatOps unapprove command requests dismissal, Stampbot
+returns `500` with `error_code` set to `dismiss_failed` if it cannot list its
+reviews or dismiss every active approval. If there are no active approvals,
+the request succeeds. Duplicate cleanup after approval remains best effort.
+Other handler-level errors still return HTTP `200`.
 
 ## Webhook events
 
@@ -161,8 +165,16 @@ outside the asyncio event loop and fails closed on timeout or engine error.
 
 ## ChatOps
 
-Stampbot lowercases and trims comments before searching for
-`@stampbot <command>`. Comments over 65,536 characters are ignored.
+Put `@stampbot <command>` alone on the first line of a new pull request
+comment or review comment. Start at the left margin. Commands are
+case-insensitive. You can add an explanation on later lines. Stampbot ignores
+edits, deletions, quoted commands, code examples and comments over 65,536
+characters.
+
+The webhook sender and comment author must have the same GitHub account ID
+and login. Stampbot checks the sender's permission for review changes. It
+ignores comments GitHub attributes to this App through
+`performed_via_github_app`. Other Apps follow the same rules as users.
 
 | Default command | Permission | Result |
 | --- | --- | --- |

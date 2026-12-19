@@ -8,6 +8,7 @@ import regex
 
 from stampbot.config import (
     DEFAULTS_INVALID,
+    MAX_LABEL_COUNT,
     MAX_PR_TITLE_LENGTH,
     MAX_TITLE_PATTERN_COUNT,
     MAX_TITLE_PATTERN_LENGTH,
@@ -86,6 +87,11 @@ def test_repo_config_default_or_config_error_preserves_valid_defaults():
 @pytest.mark.parametrize(
     ("setting", "value", "message"),
     [
+        ("auto_approve_on_label", "false", "must be a boolean"),
+        ("reapprove", 1, "must be a boolean"),
+        ("chatops_enabled", "true", "must be a boolean"),
+        ("approval_labels", ["stamp"] * (MAX_LABEL_COUNT + 1), "too many entries"),
+        ("required_labels", False, "must be a list of strings"),
         ("approve_commands", "approve", "must be a list of strings"),
         ("unapprove_commands", ["unapprove", 1], "must contain only strings"),
         (
@@ -188,18 +194,62 @@ def test_repo_config_invalid_permission():
         RepoConfig.from_toml(toml_content)
 
 
-@pytest.mark.parametrize("setting", ["approve_commands", "unapprove_commands"])
+@pytest.mark.parametrize("setting", ["auto_approve_on_label", "reapprove", "chatops_enabled"])
+@pytest.mark.parametrize("value", ['"false"', '"true"', "0", "1", "[]"])
+def test_repo_config_rejects_non_boolean_flags(setting, value):
+    """Reject quoted booleans and other types regardless of truthiness."""
+    with pytest.raises(ValueError, match=f"{setting} must be a boolean"):
+        RepoConfig.from_toml(f"{setting} = {value}")
+
+
+def test_repo_config_accepts_disabled_flags_and_empty_label_lists():
+    """Explicit false and empty arrays override enabled service defaults."""
+    config = RepoConfig.from_toml(
+        """
+auto_approve_on_label = false
+reapprove = false
+chatops_enabled = false
+approval_labels = []
+required_labels = []
+""",
+        defaults={**REPO_CONFIG_DEFAULTS, "reapprove": True, "required_labels": ["ready"]},
+    )
+    assert config.auto_approve_on_label is False
+    assert config.reapprove is False
+    assert config.chatops_enabled is False
+    assert config.approval_labels == []
+    assert config.required_labels == []
+
+
+@pytest.mark.parametrize(
+    "setting", ["approval_labels", "required_labels", "approve_commands", "unapprove_commands"]
+)
 @pytest.mark.parametrize(
     ("value", "message"),
     [
         ('"approve"', "must be a list of strings"),
+        ("false", "must be a list of strings"),
         ("[1]", "must contain only strings"),
+        ('[""]', "must not contain blank entries"),
+        ('["  "]', "must not contain blank entries"),
     ],
 )
-def test_repo_config_rejects_invalid_command_lists(setting, value, message):
-    """Test ChatOps command settings fail closed unless they are string lists."""
-    with pytest.raises(ValueError, match=message):
+def test_repo_config_rejects_invalid_string_lists(setting, value, message):
+    """Require command and label settings to be lists of strings."""
+    with pytest.raises(ValueError, match=f"{setting} {message}"):
         RepoConfig.from_toml(f"{setting} = {value}")
+
+
+@pytest.mark.parametrize("setting", ["approval_labels", "required_labels"])
+def test_repo_config_bounds_label_lists(setting):
+    """Keep labels in order and reject oversized lists without truncation."""
+    labels = [f"label-{i}" for i in range(MAX_LABEL_COUNT)]
+    config = RepoConfig.from_toml(f"{setting} = {labels!r}")
+    assert getattr(config, setting) == labels
+
+    labels.append("extra")
+    with pytest.raises(ValueError, match=f"{setting} contains too many entries"):
+        RepoConfig.from_toml(f"{setting} = {labels!r}")
 
 
 def test_repo_config_detaches_valid_command_lists():

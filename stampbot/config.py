@@ -20,6 +20,9 @@ MAX_TITLE_PATTERN_COUNT = 20
 MAX_TITLE_PATTERN_LENGTH = 256
 TITLE_PATTERN_TIMEOUT_SECONDS = 0.01
 
+# Each missing approval label can require a separate GitHub API lookup.
+MAX_LABEL_COUNT = 100
+
 # Default values for repo configuration
 # These can be overridden in settings.toml or per-repo stampbot.toml
 REPO_CONFIG_DEFAULTS = {
@@ -195,22 +198,30 @@ class RepoConfig:
                 bare slugs mean the repository owner's organization
             config_error: Config error message if config was invalid
         """
-        self.approval_labels = approval_labels
-        self.auto_approve_on_label = auto_approve_on_label
-        self.reapprove = reapprove
-        self.chatops_enabled = chatops_enabled
+        self.approval_labels = self._validate_string_list(
+            approval_labels, "approval_labels", maximum=MAX_LABEL_COUNT
+        )
+        self.auto_approve_on_label = self._validate_bool(
+            auto_approve_on_label, "auto_approve_on_label"
+        )
+        self.reapprove = self._validate_bool(reapprove, "reapprove")
+        self.chatops_enabled = self._validate_bool(chatops_enabled, "chatops_enabled")
         self.chatops_required_permission = self._validate_required_permission(
             chatops_required_permission
         )
-        self.approve_commands = self._validate_command_list(
+        self.approve_commands = self._validate_string_list(
             approve_commands,
             "approve_commands",
         )
-        self.unapprove_commands = self._validate_command_list(
+        self.unapprove_commands = self._validate_string_list(
             unapprove_commands,
             "unapprove_commands",
         )
-        self.required_labels = required_labels or []
+        self.required_labels = self._validate_string_list(
+            [] if required_labels is None else required_labels,
+            "required_labels",
+            maximum=MAX_LABEL_COUNT,
+        )
         title_patterns = required_title_patterns if required_title_patterns is not None else []
         self._compiled_title_patterns = self._compile_title_patterns(title_patterns)
         self.required_title_patterns = list(title_patterns)
@@ -298,24 +309,49 @@ class RepoConfig:
             raise
 
     @staticmethod
-    def _validate_command_list(commands: object, setting: str) -> list[str]:
-        """Require one command setting to be a list containing only strings.
+    def _validate_bool(value: object, setting: str) -> bool:
+        """Require a boolean without coercing strings or integers.
 
         Args:
-            commands: Parsed application or repository setting.
+            value: Parsed application or repository setting.
             setting: Setting name used in the validation error.
 
         Returns:
-            A detached copy of the validated command list.
+            The validated boolean.
 
         Raises:
-            ValueError: If the setting is not a list of strings.
+            ValueError: If the setting is not a boolean.
         """
-        if not isinstance(commands, list):
+        if not isinstance(value, bool):
+            raise ValueError(f"{setting} must be a boolean")
+        return value
+
+    @staticmethod
+    def _validate_string_list(
+        values: object, setting: str, *, maximum: int | None = None
+    ) -> list[str]:
+        """Require a list containing only strings, optionally bounded in size.
+
+        Args:
+            values: Parsed application or repository setting.
+            setting: Setting name used in the validation error.
+            maximum: Maximum number of entries, if set.
+
+        Returns:
+            A detached copy of the validated list.
+
+        Raises:
+            ValueError: If the setting is not a list of strings or exceeds the limit.
+        """
+        if not isinstance(values, list):
             raise ValueError(f"{setting} must be a list of strings")
-        if any(not isinstance(command, str) for command in commands):
+        if maximum is not None and len(values) > maximum:
+            raise ValueError(f"{setting} contains too many entries (maximum: {maximum})")
+        if any(not isinstance(value, str) for value in values):
             raise ValueError(f"{setting} must contain only strings")
-        return list(commands)
+        if any(not value.strip() for value in values):
+            raise ValueError(f"{setting} must not contain blank entries")
+        return list(values)
 
     @staticmethod
     def _validate_required_permission(permission: object) -> str:

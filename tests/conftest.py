@@ -92,8 +92,9 @@ def sample_comment_payload():
         },
         "comment": {
             "body": "@stampbot approve",
-            "user": {"login": "testuser"},
+            "user": {"login": "testuser", "id": 42},
         },
+        "sender": {"login": "testuser", "id": 42},
         "repository": {
             "full_name": "owner/repo",
             "name": "repo",
