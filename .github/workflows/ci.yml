@@ -468,11 +468,12 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
 
-  build-image:
-    name: Build Docker Image
+  publish-image:
+    name: Publish Docker Image
     runs-on: ubuntu-latest
     needs: [lint, test]
-    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.run_full_ci)
+    # Only the publishing job can write the registry and shared build cache.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_full_ci)
     permissions:
       contents: read
       packages: write
@@ -496,7 +497,6 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=ref,event=branch
-            type=ref,event=pr
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -505,7 +505,7 @@ jobs:
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -517,7 +517,7 @@ jobs:
   security-scan:
     name: Security Scan
     runs-on: ubuntu-latest
-    needs: [build-image]
+    needs: [publish-image]
     if: github.event_name == 'push'
     permissions:
       contents: read
@@ -541,82 +541,99 @@ jobs:
         with:
           sarif_file: 'trivy-results.sarif'
 
-  build-pr-image:
-    name: Build PR Image
+  build-image:
+    name: Build Docker Image
     runs-on: ubuntu-latest
     needs: [lint, test]
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_full_ci)
     permissions:
       contents: read
-      packages: write
-      pull-requests: write
     outputs:
       image-tag: ${{ steps.meta.outputs.tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract PR metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: stampbot
           tags: |
             type=sha,prefix=pr-
 
-      - name: Build and push PR image
+      - name: Build PR image archive
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
-          push: true
+          push: false
+          outputs: type=docker,dest=${{ runner.temp }}/stampbot.tar
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             STAMPBOT_VERSION=0.0.0+git.${{ github.sha }}
-          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache
-          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache,mode=max
           platforms: linux/amd64
 
-      - name: Comment PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - name: Share the image with the checks in this run
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          script: |
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `🐳 Docker image built and pushed: \`${{ steps.meta.outputs.tags }}\``
-            })
+          name: stampbot-pr-image
+          path: ${{ runner.temp }}/stampbot.tar
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  build-pr-image:
+    name: Build PR Image
+    runs-on: ubuntu-latest
+    needs: [build-image]
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_full_ci)
+    permissions:
+      contents: read
+    outputs:
+      image-id: ${{ steps.verify.outputs.image-id }}
+    steps:
+      - name: Download PR image
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: stampbot-pr-image
+          path: ${{ runner.temp }}/pr-image
+
+      - name: Verify the archive loads with the expected PR tag
+        id: verify
+        env:
+          IMAGE: ${{ needs.build-image.outputs.image-tag }}
+        run: |
+          docker load --input "$RUNNER_TEMP/pr-image/stampbot.tar"
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
+          echo "image-id=$image_id" >> "$GITHUB_OUTPUT"
 
   security-scan-pr:
     name: Security Scan (PR)
     runs-on: ubuntu-latest
     needs: [build-pr-image]
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_full_ci)
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Download PR image
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: stampbot-pr-image
+          path: ${{ runner.temp }}/pr-image
 
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: '${{ needs.build-pr-image.outputs.image-tag }}'
+          input: ${{ runner.temp }}/pr-image/stampbot.tar
           format: 'table'
           exit-code: '1'
           severity: 'CRITICAL,HIGH'
@@ -627,15 +644,21 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-pr-image]
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_full_ci)
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Log in to Container Registry
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Download PR image
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: stampbot-pr-image
+          path: ${{ runner.temp }}/pr-image
+
+      - name: Load PR image
+        run: docker load --input "$RUNNER_TEMP/pr-image/stampbot.tar"
 
       # Both steps run inside the image with the checkout mounted read-only, so
       # they inspect the interpreters that ship rather than copies of them. The
@@ -646,18 +669,18 @@ jobs:
       # from the mounted checkout or the environment.
       - name: Compare the venv with requirements.txt
         env:
-          IMAGE: ${{ needs.build-pr-image.outputs.image-tag }}
+          IMAGE: ${{ needs.build-pr-image.outputs.image-id }}
         run: >-
-          docker run --rm --network none --cap-drop ALL --read-only
+          docker run --pull=never --rm --network none --cap-drop ALL --read-only
           --volume "${GITHUB_WORKSPACE}:/src:ro"
           "${IMAGE}"
           python -I -B /src/.github/scripts/check_image_contents.py /src/requirements.txt
 
       - name: Confirm the base interpreter ships no distributions
         env:
-          IMAGE: ${{ needs.build-pr-image.outputs.image-tag }}
+          IMAGE: ${{ needs.build-pr-image.outputs.image-id }}
         run: >-
-          docker run --rm --network none --cap-drop ALL --read-only
+          docker run --pull=never --rm --network none --cap-drop ALL --read-only
           --volume "${GITHUB_WORKSPACE}:/src:ro"
           "${IMAGE}"
           /usr/local/bin/python3 -I -B /src/.github/scripts/check_image_contents.py /dev/null
