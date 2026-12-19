@@ -8,6 +8,8 @@ operational procedures, reference facts, and design discussion separate.
 | You need to… | Read |
 | --- | --- |
 | Create the GitHub App or choose a runtime | [Install Stampbot](../INSTALLATION.md) |
+| Move from Stampbot 1.12.7 to 2.x | [Keep author restrictions during the rollout](operations.md#upgrade-from-stampbot-1127) |
+| Move from Stampbot 2.x to 3.x | [Update commands, policy and webhook handling](operations.md#upgrade-from-stampbot-2x-to-3x) |
 | Install, upgrade, or roll back on Kubernetes | [Helm chart guide](../charts/stampbot/README.md) |
 | Deploy through GitHub Actions to Google Cloud Run | [Deploy to Cloud Run](deploy-gcp-cloudrun.md) |
 | Check signatures and provenance before promotion | [Verify a release](release-verification.md) |

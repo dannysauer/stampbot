@@ -8,6 +8,10 @@ The chart is published as an OCI artifact at
 `oci://ghcr.io/dannysauer/charts/stampbot`. Use a fixed chart version for every
 install and upgrade.
 
+Upgrading to chart 2.0.0? It runs Stampbot 3.0.0 by default.
+[Check your policies and command templates](#upgrade-the-release) before
+you replace the running pods.
+
 ## What the chart deploys
 
 The main Service carries webhook and health traffic. Metrics use a second,
@@ -752,6 +756,26 @@ admission, image policy, runtime policy, and namespace isolation remain the
 operator's responsibility.
 
 ## Upgrade the release
+
+Check the application version as well as the chart. These are the defaults
+for the published releases.
+
+| Chart | Stampbot | Before upgrading |
+| --- | --- | --- |
+| 0.14.8 | 1.12.7 | Keep `allowed_users` and `allowed_teams` while a 1.12.7 rollback is possible. |
+| 1.0.0 | 2.0.0 | Check the [author filter](https://github.com/dannysauer/stampbot/blob/v2.0.0/docs/repository-policy.md#author-entries) and any inherited defaults. |
+| 1.1.0 | 2.1.0 | Verify approvals against the reviewed commit. |
+| 2.0.0 | 3.0.0 | [Prepare commands, policy and webhook handling](https://github.com/dannysauer/stampbot/blob/v3.0.0/docs/operations.md#upgrade-from-stampbot-2x-to-3x). |
+
+Chart 2.0.0 uses the same values and templates as 1.1.0. The application
+changes even if your values file doesn't. A nonempty `image.tag` overrides
+the chart's app version, and `image.digest` takes precedence over both.
+Check the rendered Deployment's image before applying it.
+
+If a GitOps controller owns the release, change the chart revision and
+any image override in Git. Use the controller's rollout status and revert
+the Git change for rollback. The Helm commands below assume you manage the
+release directly.
 
 Read the target release notes and compare the values schema before changing the
 cluster. Keep your complete values file outside Helm release history.

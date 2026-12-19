@@ -3,6 +3,10 @@
 Use this guide to create a Cloud Run service and connect it to Stampbot's
 `Deploy to Cloud Run` workflow.
 
+If you already run Stampbot, [prepare for 3.x](operations.md#upgrade-from-stampbot-2x-to-3x)
+before sending traffic to the new revision. Keep the last healthy revision
+available for [rollback](#roll-back-a-revision).
+
 The workflow deploys a versioned Docker Hub image to an existing service. It
 also sets port `8000` and allows unauthenticated requests. It doesn't supply a
 runtime identity, environment variables, or Secret Manager bindings, so Cloud

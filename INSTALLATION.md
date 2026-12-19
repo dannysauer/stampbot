@@ -6,6 +6,10 @@ repository Stampbot should serve.
 
 Every production runtime needs a public HTTPS route to `POST /webhook`.
 
+Already running Stampbot? Keep the existing GitHub App. Before replacing the
+image, check the upgrade instructions for [1.12.7](docs/operations.md#upgrade-from-stampbot-1127)
+or [2.x](docs/operations.md#upgrade-from-stampbot-2x-to-3x).
+
 ## Choose a runtime
 
 | Runtime | Choose it when… | Go to |
@@ -155,10 +159,11 @@ as `STAMPBOT_BASE_URL` before creating the App.
 ## Run the container
 
 Choose and [verify](docs/release-verification.md) a release before promotion.
-This verified example uses app release `1.11.9`:
+This example uses Stampbot 3.0.0. Use the same application version when
+you check the release evidence and when you start the container.
 
 ```bash
-APP_VERSION=1.11.9
+APP_VERSION=3.0.0
 ```
 
 Create a local environment file:
@@ -222,12 +227,13 @@ rotated key or webhook secret.
 ## Install with Helm
 
 You need Kubernetes namespace access, Helm 3.12 or newer, and the three GitHub
-App credentials. This verified example uses chart release `0.13.12`.
+App credentials. This example uses chart 2.0.0, which runs Stampbot 3.0.0
+unless you override the image.
 
 Read the webhook secret without putting it in shell history:
 
 ```bash
-CHART_VERSION=0.13.12
+CHART_VERSION=2.0.0
 kubectl create namespace stampbot
 
 read -r -s -p "GitHub webhook secret: " STAMPBOT_WEBHOOK_SECRET
