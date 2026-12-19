@@ -94,8 +94,9 @@ def preview(
     lines.extend(
         [
             "",
-            "This estimate includes unreleased work on main. Edits to the final message, new tags "
-            "or changes to main can change the result. Only the release workflow publishes.",
+            "The forecast includes unreleased work on main.",
+            "New commits, tags or merge message edits can change it.",
+            "Only the release workflow publishes.",
         ]
     )
     return "\n".join(lines) + "\n"
