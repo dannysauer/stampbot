@@ -125,7 +125,12 @@ request. Configure branch rules to dismiss stale approvals on new commits.
 
 ## Label-driven approval
 
-`auto_approve_on_label` controls the behavior below.
+`auto_approve_on_label` enables this path. The table describes the default
+behavior when `allowed_approvers` is empty. With an
+[approver list](repository-policy.md#allowed-approvers), only the `labeled`
+event adding an approval label can grant a review. Its sender must qualify
+and that label must appear on the PR. Removing an approval label still
+dismisses reviews.
 
 | Pull request action | Conditions | Result |
 | --- | --- | --- |
@@ -143,7 +148,7 @@ approval of the current head does.
 
 GitHub sends `opened` and one `labeled` event for each label present when a
 pull request is created, and it can send them to different replicas within a
-second. Every one of those events may approve. After each approval Stampbot
+second. With no approver restriction, each event may approve. After each approval Stampbot
 re-reads its reviews and dismisses every approval of the same head except the
 newest, with the message `Duplicate Stampbot approval`. GitHub counts only a
 reviewer's latest review, so keeping the newest leaves the pull request
@@ -187,7 +192,10 @@ ignores comments GitHub attributes to this App through
 Custom command words come from repository policy. A command is one `\w+` word.
 An unknown word returns an ignored result.
 
-ChatOps authorization is separate from label-driven eligibility filters.
+For every review command, a configured `allowed_approvers` list adds a
+second requirement to the role in the table. The commenter must match by
+login or team membership. Help stays available to everyone. ChatOps does
+not apply PR author, label or title filters.
 
 ## GitHub writes
 

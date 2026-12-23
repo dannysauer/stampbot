@@ -61,16 +61,17 @@ therefore agree without coordination, and GitHub remains authoritative.
 ```mermaid
 stateDiagram-v2
     [*] --> Unapproved
-    Unapproved --> Approved: matching label or authorized command
+    Unapproved --> Approved: eligible label request or authorized command
     Approved --> Dismissed: label removed or unapprove command
     Approved --> Stale: head commit changes
-    Stale --> Approved: reapprove enabled, label event, or authorized command
-    Dismissed --> Approved: later matching event or command
+    Stale --> Approved: eligible renewal or fresh authorized request
+    Dismissed --> Approved: later eligible request
 ```
 
 The same flow in words:
 
-- `opened`, `reopened`, and `labeled` may create a label-driven approval.
+- With an empty `allowed_approvers` list, `opened`, `reopened`, and
+  `labeled` may create a label-driven approval.
   GitHub sends both `opened` and `labeled` for a pull request created with a
   label, so two replicas can approve at once. Stampbot accepts that and
   dismisses every approval of the head except the newest afterwards, rather
@@ -78,9 +79,12 @@ The same flow in words:
   other never arrives.
 - Every configured eligibility category must pass before that approval.
 - Removing any configured approval label dismisses active Stampbot approvals.
-- A new head makes an old approval stale. `reapprove` decides whether a
-  `synchronize` event may create a fresh review; a later `labeled` or
-  `reopened` event, or a command, may do so regardless.
+- A new head makes an old approval stale. Without an approver restriction,
+  `reapprove` decides whether a push can renew a previous approval.
+- When `allowed_approvers` is set to a nonempty list, only the event adding
+  the approval label identifies its sender. An allowed actor must add that
+  label or post an authorized command for each new approval. The command
+  also requires the configured repository role.
 - An authorized ChatOps command may approve the current head or dismiss active
   Stampbot reviews.
 
@@ -123,8 +127,9 @@ fails closed.
 | Component | Owns |
 | --- | --- |
 | `stampbot/main.py` | HTTP routes, body limits, setup gates, and request metrics |
-| `stampbot/webhook_handler.py` | Event routing, policy decisions, ChatOps, and review lifecycle |
-| `stampbot/repo_policy.py` | Policy lookup order and the per-replica policy cache |
+| `stampbot/webhook_handler.py` | Event routing, ChatOps and the review lifecycle |
+| `stampbot/review_requests.py` | Webhook sender identity and label event decisions |
+| `stampbot/repo_policy.py` | Policy lookup, per-replica cache and approver membership checks |
 | `stampbot/github_client.py` | App authentication, installation clients, retries, and GitHub calls |
 | `stampbot/installation_auth.py` | Installation credentials: one token exchange at a time per installation, traced and counted |
 | `stampbot/config.py` | Service settings, repository defaults, TOML parsing, and policy validation |

@@ -16,14 +16,17 @@ def script(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("release_preview")
 
 
-def test_squash_loses_breaking_subject_but_keeps_unreleased_work(script: ModuleType) -> None:
+@pytest.mark.parametrize("module", ["webhook_handler", "review_requests"])
+def test_squash_loses_breaking_subject_but_keeps_unreleased_work(
+    script: ModuleType, module: str
+) -> None:
     summary = script.preview(
         "fix: update policy",
         "v2.3.0",
         [script.planner.Commit("feat: add option")],
         [script.planner.Commit("fix(policy)!: change default")],
         False,
-        ["stampbot/config.py", "stampbot/webhook_handler.py", "docs/reference.md"],
+        ["stampbot/config.py", f"stampbot/{module}.py", "docs/reference.md"],
     )
     assert "| Squash (PR title and commit bodies) | minor → `v2.4.0` | Publish |" in summary
     assert "| Rebase (individual commits) | major → `v3.0.0` | Publish |" in summary

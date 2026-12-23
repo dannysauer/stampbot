@@ -159,11 +159,11 @@ as `STAMPBOT_BASE_URL` before creating the App.
 ## Run the container
 
 Choose and [verify](docs/release-verification.md) a release before promotion.
-This example uses Stampbot 3.0.0. Use the same application version when
+This example uses Stampbot 3.1.0. Use the same application version when
 you check the release evidence and when you start the container.
 
 ```bash
-APP_VERSION=3.0.0
+APP_VERSION=3.1.0
 ```
 
 Create a local environment file:
@@ -227,13 +227,15 @@ rotated key or webhook secret.
 ## Install with Helm
 
 You need Kubernetes namespace access, Helm 3.12 or newer, and the three GitHub
-App credentials. This example uses chart 2.0.0, which runs Stampbot 3.0.0
-unless you override the image.
+App credentials. This example uses chart 2.1.0, which runs Stampbot 3.1.0
+unless you override the image. If you use an override, confirm that it
+supports [allowed approvers](docs/repository-policy.md#allowed-approvers)
+before relying on that policy.
 
 Read the webhook secret without putting it in shell history:
 
 ```bash
-CHART_VERSION=2.0.0
+CHART_VERSION=2.1.0
 kubectl create namespace stampbot
 
 read -r -s -p "GitHub webhook secret: " STAMPBOT_WEBHOOK_SECRET
@@ -322,7 +324,9 @@ A healthy response is:
 {"status":"ok","message":"pong"}
 ```
 
-Create a pull request in a test repository and add one configured approval
-label. The timeline should show an approval from your App.
+Create an eligible pull request in a test repository with automatic
+merging off. Have an allowed requester add the approval label after
+any required labels. The timeline should show an approval from your App.
+If you restrict approvers, [check both allowed and denied requests](docs/operations.md#enable-allowed_approvers-on-stampbot-31-or-later).
 
 If either check fails, continue in the [operations runbook](docs/operations.md).

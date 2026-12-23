@@ -1,10 +1,12 @@
 # Copyright 2026 Danny Sauer
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exercise supported v2.0.0 policies and signed deliveries through the HTTP endpoint."""
+"""Exercise supported policies and signed deliveries through the HTTP endpoint."""
 
 import hmac
 import json
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -14,6 +16,7 @@ from stampbot.webhook_handler import WebhookHandler
 from tests.conftest import load_fixture
 
 HEAD_SHA = "a" * 40
+Delivery = Callable[[str, dict[str, Any]], str]
 
 
 @pytest.fixture
@@ -57,7 +60,7 @@ def deliver(test_client, monkeypatch):
     return post
 
 
-def labeled_pr(label):
+def labeled_pr(label: str) -> dict[str, Any]:
     payload = load_fixture("pr_labeled_autoapprove")
     payload["label"]["name"] = label
     payload["pull_request"]["labels"] = [{"name": label}]
@@ -174,3 +177,55 @@ def test_disabled_automation(github, deliver):
     assert deliver("issue_comment", load_fixture("issue_comment_approve")) == "ignored"
     github.approve_pr.assert_not_called()
     github.dismiss_approval.assert_not_called()
+
+
+def test_restricted_label_requires_a_fresh_request_on_each_head(
+    github: Mock, deliver: Delivery
+) -> None:
+    """Upgrade a reapprove policy, then request a new review for the next commit."""
+    github.get_repo_file.return_value = 'allowed_approvers = ["maintainer"]\nreapprove = true'
+    payload = labeled_pr("autoapprove")
+    payload["sender"] = {"id": 101, "login": "contributor"}
+    assert deliver("pull_request", payload) == "ignored"
+    github.approve_pr.assert_not_called()
+
+    payload["sender"] = {"id": 102, "login": "maintainer"}
+    assert deliver("pull_request", payload) == "success"
+    github.find_bot_approval_reviews.return_value = [
+        {"id": 1, "state": "APPROVED", "commit_id": HEAD_SHA}
+    ]
+    payload["pull_request"]["head"]["sha"] = "b" * 40
+    payload["action"] = "synchronize"
+    del payload["label"]
+    assert deliver("pull_request", payload) == "ignored"
+    github.approve_pr.assert_called_once()
+
+    payload["action"] = "labeled"
+    payload["label"] = {"name": "autoapprove"}
+    assert deliver("pull_request", payload) == "success"
+    assert github.approve_pr.call_count == 2
+    assert [call.kwargs["head_sha"] for call in github.approve_pr.call_args_list] == [
+        HEAD_SHA,
+        "b" * 40,
+    ]
+
+
+@pytest.mark.parametrize("member", [False, True])
+def test_team_can_request_a_review_by_command_on_own_pr(
+    github: Mock, deliver: Delivery, member: bool
+) -> None:
+    """A command checks the commenter independently of the label author policy."""
+    github.get_repo_file.return_value = """
+allowed_authors = ["renovate[bot]"]
+allowed_approvers = ["@octocat/release"]
+approve_commands = ["ship"]
+"""
+    payload = load_fixture("issue_comment_approve")
+    payload["repository"]["owner"]["type"] = "Organization"
+    payload["issue"]["user"] = payload["sender"]
+    payload["comment"]["body"] = "@stampbot ship"
+    github.check_team_membership.return_value = TeamLookup(("release",) if member else ())
+    assert deliver("issue_comment", payload) == ("success" if member else "ignored")
+    github.user_has_permission.assert_called_once()
+    github.check_team_membership.assert_called_once()
+    assert github.approve_pr.call_count == int(member)

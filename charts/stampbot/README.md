@@ -8,9 +8,9 @@ The chart is published as an OCI artifact at
 `oci://ghcr.io/dannysauer/charts/stampbot`. Use a fixed chart version for every
 install and upgrade.
 
-Upgrading to chart 2.0.0? It runs Stampbot 3.0.0 by default.
-[Check your policies and command templates](#upgrade-the-release) before
-you replace the running pods.
+Chart 2.1.0 runs Stampbot 3.1.0 by default.
+[Check the image and rollout order](#upgrade-the-release) before relying on
+`allowed_approvers`.
 
 ## What the chart deploys
 
@@ -766,6 +766,13 @@ for the published releases.
 | 1.0.0 | 2.0.0 | Check the [author filter](https://github.com/dannysauer/stampbot/blob/v2.0.0/docs/repository-policy.md#author-entries) and any inherited defaults. |
 | 1.1.0 | 2.1.0 | Verify approvals against the reviewed commit. |
 | 2.0.0 | 3.0.0 | [Prepare commands, policy and webhook handling](https://github.com/dannysauer/stampbot/blob/v3.0.0/docs/operations.md#upgrade-from-stampbot-2x-to-3x). |
+| 2.0.1 | 3.0.0 | This documentation update still uses the 3.0.0 application. |
+| 2.1.0 | 3.1.0 | [Upgrade every replica before enabling allowed approvers](https://github.com/dannysauer/stampbot/blob/v3.1.0/docs/operations.md#enable-allowed_approvers-on-stampbot-31-or-later). |
+
+`allowed_approvers` is a policy key in `stampbot.toml`. It requires no new
+Helm values. Earlier application versions ignore the key. Before rolling
+back, disable the affected approval paths or restore independent review
+requirements and verify they apply.
 
 Chart 2.0.0 uses the same values and templates as 1.1.0. The application
 changes even if your values file doesn't. A nonempty `image.tag` overrides

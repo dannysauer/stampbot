@@ -7,8 +7,6 @@ import hashlib
 import hmac
 import re
 import time
-from dataclasses import dataclass
-from enum import Enum
 from typing import Any
 
 from fastapi.concurrency import run_in_threadpool
@@ -33,7 +31,8 @@ from stampbot.metrics import (
     pr_dismissals_total,
     webhook_events_total,
 )
-from stampbot.repo_policy import RepoPolicyResolver
+from stampbot.repo_policy import RepoPolicyResolver, is_allowed_approver
+from stampbot.review_requests import Decision, PullRequestEvent, chatops_sender, sender_login
 from stampbot.telemetry import add_span_attributes, create_span, set_span_error, set_span_ok
 
 logger = get_logger(__name__)
@@ -58,42 +57,6 @@ def _dismissal_result(success: bool) -> dict[str, str]:
         "message": "Failed to dismiss approvals",
         "error_code": DISMISS_FAILED,
     }
-
-
-class Decision(Enum):
-    """What a pull request event asks Stampbot to do."""
-
-    APPROVE = "approve"
-    REFRESH = "refresh"  # approve again only when a prior approval is stale
-    DISMISS = "dismiss"
-    NONE = "none"
-
-
-@dataclass(frozen=True)
-class PullRequestEvent:
-    """The parts of a pull request webhook that policy decisions read."""
-
-    action: str
-    installation_id: int
-    repo_full_name: str
-    pr_number: int
-    owner_login: str | None
-    owner_type: str | None
-    pr: dict[str, Any]
-    event_label: str | None
-    repo_config: RepoConfig
-
-    @property
-    def labels(self) -> list[str]:
-        """Names of the labels currently on the pull request."""
-        return [label["name"] for label in self.pr.get("labels", [])]
-
-    @property
-    def head_sha(self) -> str | None:
-        """Current head commit, when GitHub included it."""
-        head = self.pr.get("head")
-        sha = head.get("sha") if isinstance(head, dict) else None
-        return sha if isinstance(sha, str) and sha else None
 
 
 class WebhookHandler:
@@ -296,8 +259,18 @@ class WebhookHandler:
                 repo_config=repo_config,
             )
 
-            decision, label = self._decide(event)
+            decision, label = event.decide()
             if decision is Decision.APPROVE and label:
+                if not await is_allowed_approver(
+                    repo_config.allowed_approvers,
+                    sender_login(payload.get("sender")),
+                    installation_id,
+                    owner_login,
+                    owner_type,
+                ):
+                    add_span_attributes(span, {"webhook.result": "approver_not_allowed"})
+                    set_span_ok(span)
+                    return {"status": "ignored", "message": "Label sender is not allowed"}
                 result = await self._approve_for_label(span, event, label)
             elif decision is Decision.REFRESH and label:
                 result = await self._refresh_for_label(span, event, label)
@@ -367,60 +340,6 @@ class WebhookHandler:
             event.pr_number,
             body,
         )
-
-    def _decide(self, event: PullRequestEvent) -> tuple[Decision, str | None]:
-        """Map a pull request event to the action Stampbot takes.
-
-        Args:
-            event: Pull request event with valid repository policy.
-
-        Returns:
-            The decision and the approval label it concerns, if any.
-        """
-        config = event.repo_config
-        if not config.auto_approve_on_label:
-            return Decision.NONE, None
-
-        if event.action == "unlabeled":
-            if event.event_label in config.approval_labels:
-                return Decision.DISMISS, event.event_label
-            return Decision.NONE, None
-
-        label = self._find_approval_label(event.labels, config)
-        if label is None:
-            return Decision.NONE, None
-
-        if event.action in ("opened", "reopened"):
-            # GitHub also sends a labeled event for every label present when a
-            # pull request is created. Both events approve, because a missed
-            # approval costs more than a duplicate one; _approve_pr dismisses
-            # any duplicate afterwards.
-            return Decision.APPROVE, label
-
-        if event.action == "labeled":
-            if event.event_label in config.approval_labels:
-                return Decision.APPROVE, label
-            return Decision.REFRESH, label
-
-        if event.action == "synchronize" and config.reapprove:
-            return Decision.REFRESH, label
-
-        return Decision.NONE, None
-
-    def _find_approval_label(self, labels: list[str], repo_config: RepoConfig) -> str | None:
-        """Find the first configured approval label present on the PR.
-
-        Args:
-            labels: Current PR labels.
-            repo_config: Repository configuration.
-
-        Returns:
-            Matching approval label, if present.
-        """
-        for label in repo_config.approval_labels:
-            if label in labels:
-                return label
-        return None
 
     async def _refresh_for_label(
         self, span: Span | None, event: PullRequestEvent, label: str
@@ -713,36 +632,6 @@ class WebhookHandler:
         """
         return bool(self._active_approvals_for_head(reviews, head_sha))
 
-    @staticmethod
-    def _chatops_sender(sender: object, author: object) -> str | None:
-        """Return the event sender's login only when they authored the comment.
-
-        Args:
-            sender: Sender from the signed webhook.
-            author: User attributed to the comment.
-
-        Returns:
-            The sender's login if both accounts agree on ID and login.
-        """
-        if not isinstance(sender, dict) or not isinstance(author, dict):
-            return None
-        sender_id = sender.get("id")
-        author_id = author.get("id")
-        login = sender.get("login")
-        author_login = author.get("login")
-        if (
-            type(sender_id) is not int
-            or sender_id <= 0
-            or type(author_id) is not int
-            or sender_id != author_id
-            or not isinstance(login, str)
-            or not login.strip()
-            or not isinstance(author_login, str)
-            or login.lower() != author_login.lower()
-        ):
-            return None
-        return login
-
     async def _handle_pr_comment(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Handle PR comment events for chatops.
 
@@ -776,7 +665,7 @@ class WebhookHandler:
             return {"status": "ignored", "message": "No command found"}
         command = command_match.group(1)
 
-        commenter = self._chatops_sender(payload.get("sender"), comment.get("user"))
+        commenter = chatops_sender(payload.get("sender"), comment.get("user"))
         if not commenter:
             return {"status": "ignored", "message": "Cannot verify comment author"}
         app = comment.get("performed_via_github_app")
@@ -876,21 +765,30 @@ class WebhookHandler:
                     repo_config.chatops_required_permission,
                 )
                 if not has_permission:
+                    denial = ("forbidden", "Insufficient permissions for ChatOps commands")
+                elif not await is_allowed_approver(
+                    repo_config.allowed_approvers,
+                    commenter,
+                    installation_id,
+                    owner_login,
+                    owner_type,
+                ):
+                    denial = ("approver_not_allowed", "Commenter is not an allowed approver")
+                else:
+                    denial = None
+
+                if denial:
+                    reason, message = denial
                     chatops_commands_total.labels(command=command, status="forbidden").inc()
                     add_span_attributes(
                         span,
                         {
-                            "chatops.result": "forbidden",
-                            "chatops.required_permission": (
-                                repo_config.chatops_required_permission
-                            ),
+                            "chatops.result": reason,
+                            "chatops.required_permission": repo_config.chatops_required_permission,
                         },
                     )
                     set_span_ok(span)
-                    return {
-                        "status": "ignored",
-                        "message": "Insufficient permissions for ChatOps commands",
-                    }
+                    return {"status": "ignored", "message": message}
 
             # Handle approve commands
             if command in repo_config.approve_commands:
@@ -977,6 +875,14 @@ class WebhookHandler:
             ]
         )
 
+        if repo_config.allowed_approvers:
+            lines.extend(
+                [
+                    "Approve and unapprove also require a match in `allowed_approvers`.",
+                    "",
+                ]
+            )
+
         approve_commands = ", ".join(
             f"`@stampbot {command}`" for command in repo_config.approve_commands
         )
@@ -997,6 +903,11 @@ class WebhookHandler:
         if repo_config.auto_approve_on_label:
             approval_labels = ", ".join(f"`{label}`" for label in repo_config.approval_labels)
             lines.append(f"Adding any of these labels can trigger approval: {approval_labels}")
+            if repo_config.allowed_approvers:
+                lines.append(
+                    "An allowed approver must apply the label for each new approval. "
+                    "Pushing or reopening alone won't renew it."
+                )
         else:
             lines.append("Label-based auto-approval is disabled in this repository.")
 

@@ -95,7 +95,7 @@ an unapprove command. Stampbot doesn't schedule a retry.
 ### Deploy and verify
 
 1. [Verify the release](release-verification.md). Chart 2.0.0 defaults to
-   Stampbot 3.0.0. Check for image overrides before you
+   Stampbot 3.0.0 and chart 2.1.0 defaults to 3.1.0. Check for image overrides before you
    [upgrade the chart](../charts/stampbot/README.md#upgrade-the-release)
    or [deploy to Cloud Run](deploy-gcp-cloudrun.md).
 2. [Check the process](#check-the-process) on every replica. Confirm
@@ -110,6 +110,39 @@ an unapprove command. Stampbot doesn't schedule a retry.
    an unexpected review appears. [Roll back](#roll-back) to the recorded
    revision, then check existing reviews. Rolling back the service doesn't
    undo reviews it already submitted.
+
+## Enable allowed_approvers on Stampbot 3.1 or later
+
+Stampbot 3.0.0 and earlier ignore `allowed_approvers`. Keep existing review
+requirements in place throughout the upgrade. No policy change is required
+to retain the current behavior.
+
+1. Record the current policy and image. [Verify the release](release-verification.md)
+   and deploy Stampbot 3.1.0 or later. Chart 2.1.0 defaults to 3.1.0.
+   Check image overrides and [confirm the version](#check-the-process)
+   on every replica before changing policy.
+2. In a test repository with automatic merging off, set
+   [allowed approvers](repository-policy.md#allowed-approvers). List any
+   App that should still request approvals by its full `[bot]` login.
+   Confirm that the installation has Members read access if you use teams.
+   Wait for the configured policy cache to expire (300 seconds by default).
+3. On an eligible, unapproved PR, have an unlisted user apply the approval
+   label. Expect no review. Remove it, then have a listed user apply it.
+   Expect a review on the current commit. Push another commit and confirm
+   that Stampbot issues no new review until an allowed actor requests one,
+   even with `reapprove = true`.
+4. If ChatOps is enabled, test a new approve command from two users with
+   the required role on an unapproved PR. Try the unlisted user first.
+   Only the listed user should trigger a review. Confirm that an unlisted
+   user's unapprove command leaves it in place and a listed user's
+   unapprove command dismisses it.
+5. Stop on any unexpected review or dismissal. Otherwise apply the tested
+   policy to the intended repositories and check the next request.
+
+Before rolling back to an older version, restore independent review
+requirements or disable the affected approval paths. Allow the policy
+cache to expire and verify the restriction before replacing replicas.
+Review existing approvals separately. Changing the policy leaves them in place.
 
 ## Check the process
 
@@ -213,8 +246,8 @@ source of truth.
 | Organization fallback is missing | The App is installed on the organization's `.github` repository. |
 | Stampbot comments that it can't find a team | The team slug is spelled correctly, and Members has read access. GitHub reports both problems the same way. |
 | Stampbot comments that GitHub doesn't support teams on personal accounts | The repository belongs to a user. Replace team entries with logins. |
-| Policy fails with `Stampbot only looks up teams in the repository owner's organization` | An `allowed_authors` or `allowed_teams` entry names another organization. The error names the file and the corrected entry. |
-| An authorized ChatOps user is rejected | Administration has read access. |
+| Policy fails with `Stampbot only looks up teams in the repository owner's organization` | An `allowed_authors`, `allowed_teams` or `allowed_approvers` entry names another organization. The error names the file and the corrected entry. |
+| An authorized ChatOps user is rejected | Check Administration read access for the role check and Members read access for team lookup. Confirm the commenter matches any effective `allowed_approvers` restriction. |
 | Comments never arrive | Issue comment and review comment events are subscribed. |
 
 Approve changed App permissions on each installation before redelivering the
@@ -271,6 +304,8 @@ from stampbot.config import RepoConfig
 config = RepoConfig.from_toml(Path(sys.argv[1]).read_text())
 if not config.author_filter_from_defaults:
     config.author_filter_source = sys.argv[1]
+if not config.approver_filter_from_defaults:
+    config.approver_filter_source = sys.argv[1]
 config.check_team_owner(sys.argv[2])
 for setting in config.deprecated_settings:
     print(f"{setting} is deprecated. Check the oldest rollback version before migrating.")
@@ -310,7 +345,8 @@ automation. Stampbot records these failures as policy-load errors.
 | Removing one approval label dismisses the review | This is current behavior, even when another approval label remains. |
 | A new commit is not approved | `reapprove` defaults to `false`. Add an approval label again or comment `@stampbot approve` to approve the new head. |
 | A repeated event creates no review | An active Stampbot approval already covers the current head. |
-| `synchronize` does nothing with `reapprove = true` | A prior App review and a configured approval label must both exist. |
+| `synchronize` does nothing with `reapprove = true` | A prior App review and a configured approval label must both exist. A nonempty `allowed_approvers` list requires a fresh request instead. |
+| The label is present but no approval appears | Check who applied the approval label against [allowed approvers](repository-policy.md#allowed-approvers). Apply required labels first, then have an allowed actor add the approval label. |
 | Title evaluation fails safely | Simplify the expression or split it. Each pattern has a 10 ms budget. |
 
 Title matching accepts at most 20 patterns of 256 characters. It evaluates at
@@ -321,11 +357,11 @@ most 256 title characters. A timeout or engine error never creates an approval.
 | Symptom | Check |
 | --- | --- |
 | `@stampbot help` does nothing | Put the command alone on the first line of a new pull request comment. Check that its webhook reached Stampbot. |
-| Approve or unapprove is forbidden | The commenter meets `chatops_required_permission`. |
+| Approve or unapprove is forbidden | Check the commenter's `chatops_required_permission` and their login or team membership against `allowed_approvers`. |
 | The command is unknown | Its word appears in `approve_commands` or `unapprove_commands`. |
 | A custom command is ignored | Use one word containing only letters, digits and underscores. |
 | A long comment is ignored | Retry below 65,536 characters. |
-| ChatOps ignores label filters | This is intentional; repository permission authorizes ChatOps. |
+| ChatOps ignores label filters | Commands check the sender's role and approver eligibility independently of PR filters. |
 
 `@stampbot help` does not require the collaborator permission check. It reports
 the effective command and policy names so contributors can discover them.

@@ -1,7 +1,11 @@
 # Copyright 2026 Danny Sauer
 # SPDX-License-Identifier: Apache-2.0
 
-"""Repository policy resolution with a short-lived in-memory cache."""
+"""Resolve repository policy and check active approver membership."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
 
 from cachetools import TTLCache
 from fastapi.concurrency import run_in_threadpool
@@ -18,6 +22,10 @@ from stampbot.logger import get_logger
 from stampbot.metrics import repo_config_loads_total
 from stampbot.telemetry import add_span_attributes, create_span, set_span_error, set_span_ok
 
+if TYPE_CHECKING:
+    from stampbot.principals import PrincipalSet
+
+
 logger = get_logger(__name__)
 
 POLICY_FILE = "stampbot.toml"
@@ -25,6 +33,43 @@ POLICY_FILE = "stampbot.toml"
 POLICY_CACHE_SIZE = 1024
 
 PolicyKey = tuple[int, str, str]
+
+
+async def is_allowed_approver(
+    actors: PrincipalSet,
+    login: str | None,
+    installation_id: int,
+    owner_login: str | None,
+    owner_type: str | None,
+) -> bool:
+    """Check the actor requesting the review against the effective policy.
+
+    Args:
+        actors: Effective allowed_approvers list.
+        login: Verified event sender, or None for an incomplete identity.
+        installation_id: GitHub App installation receiving the event.
+        owner_login: Repository owner.
+        owner_type: GitHub account type of the owner.
+
+    Returns:
+        True for an unrestricted policy, a listed login or a verified member.
+    """
+    if not actors:
+        return True
+    if not login or not login.isascii():
+        return False
+    if actors.has_login(login):
+        return True
+    if not actors.teams or owner_type != "Organization" or not owner_login:
+        return False
+    lookup = await run_in_threadpool(
+        github_client.check_team_membership,
+        installation_id,
+        owner_login,
+        login,
+        actors.team_slugs(),
+    )
+    return not lookup.missing and actors.has_any_team(lookup.member_of)
 
 
 class RepoPolicyResolver:
@@ -252,6 +297,8 @@ class RepoPolicyResolver:
                 raise RedactedConfigError(DEFAULTS_INVALID, detail=str(e)) from e
             if not repo_config.author_filter_from_defaults:
                 repo_config.author_filter_source = where
+            if not repo_config.approver_filter_from_defaults:
+                repo_config.approver_filter_source = where
             repo_config.check_team_owner(owner_login, owner_type)
         except ValueError as e:
             repo_config_loads_total.labels(status="error").inc()
