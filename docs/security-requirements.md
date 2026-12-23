@@ -33,6 +33,10 @@ untrusted input.
   the command alone, without indentation.
 - Require the webhook sender and comment author to match by ID and login.
   Check the sender's repository permission before an approve or unapprove command.
+- When `allowed_approvers` is nonempty, also require a listed login or verified
+  team member for approval and dismissal commands. For label approvals, require
+  that actor on the event adding the approval label. Never infer permission
+  from a label already present. Keep label removal effective for revocation.
 - Create and dismiss reviews only under Stampbot's App identity.
 - Never merge pull requests or change branch protection.
 - Keep `reapprove` an explicit repository choice.
@@ -44,7 +48,7 @@ GitHub branch rules remain the final enforcement boundary.
 - Require every configured label-driven filter category to pass.
 - Treat login and team entries in `allowed_authors` as alternatives within the
   author category.
-- Reject an `allowed_authors` team outside the repository owner's organization.
+- Reject teams outside the repository owner's organization in either list.
 - Keep ChatOps authorization separate from label-driven filters.
 - Stop automation for readable but invalid TOML.
 - Stop automation when GitHub cannot complete a target-repository policy read.

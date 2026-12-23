@@ -93,18 +93,22 @@ unapprove_commands = ["unapprove", "unstamp"]
 required_labels = []
 required_title_patterns = []
 allowed_authors = []
+allowed_approvers = []
 ```
 
 Dynaconf's double-underscore form addresses nested defaults. For example,
 `STAMPBOT_DEFAULTS__CHATOPS_REQUIRED_PERMISSION=write` changes the service-wide
-ChatOps threshold.
+ChatOps threshold. The `allowed_approvers` default requires Stampbot 3.1
+or later. A policy file can replace it, including with an empty list.
+Use [the rollout checks](operations.md#enable-allowed_approvers-on-stampbot-31-or-later)
+before relying on it.
 
 Stampbot validates defaults each time it loads policy for a repository that
 uses them. An invalid default stops automation for that repository, the same
 as an invalid policy file. Repository users see only that the defaults are
 invalid and that they should contact you; Stampbot logs the full error, with
 the setting and value, as `Invalid service default configuration`. A team in
-`allowed_authors` must belong to the organization that owns the event's
+`allowed_authors` or `allowed_approvers` must belong to the organization that owns the event's
 repository, so a default that names a team is usually a mistake: it fails for
 every repository outside that organization, and it's ignored in repositories
 owned by personal accounts. Put team rules in each organization's `.github`
@@ -126,7 +130,7 @@ a warning when Stampbot uses them.
 | Contents | Read-only | Read repository and organization policy. | A missing file advances lookup. An unavailable optional `OWNER/.github` repository advances to service defaults. Other read failures stop automation for the event. |
 | Metadata | Read-only | Read required repository metadata. | The installation can't operate normally. |
 | Issues | Read-only | Receive and inspect pull request issue comments. | Issue-comment ChatOps is unavailable. |
-| Members | Read-only | Check organization team membership. | GitHub can't find listed teams, so Stampbot doesn't approve and comments on the pull request. |
+| Members | Read-only | Check organization team membership. | A team cannot authorize a request without verified membership. An author team lookup can trigger a diagnostic comment. An approver lookup failure leaves the review unchanged without posting a comment. |
 | Administration | Read-only | Read collaborator permission for ChatOps. | Approve and unapprove commands fail closed. |
 
 The App manifest subscribes to these events:

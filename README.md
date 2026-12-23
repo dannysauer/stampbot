@@ -25,10 +25,11 @@ reviews as a person. That boundary is the point.
 Visit the [Stampbot project site](https://stampbot.github.io/) for the short
 version, or keep reading for a working setup.
 
-**Upgrading an existing installation?** Chart 2.0.0 runs Stampbot 3.0.0 by
-default. [Check your commands and policy files before upgrading](docs/operations.md#upgrade-from-stampbot-2x-to-3x).
-If you're on [1.12.7](docs/operations.md#upgrade-from-stampbot-1127),
-check the author filter first.
+**Upgrading an existing installation?** Chart 2.1.0 defaults to Stampbot
+3.1.0. [Upgrade every replica before enabling `allowed_approvers`](docs/operations.md#enable-allowed_approvers-on-stampbot-31-or-later).
+Coming from [2.x](docs/operations.md#upgrade-from-stampbot-2x-to-3x) or
+[1.12.7](docs/operations.md#upgrade-from-stampbot-1127)? Check the earlier
+migration steps first.
 
 ## Choose when Stampbot may approve
 
@@ -45,17 +46,20 @@ Label approval can also require another label, a matching title, or a
 particular pull request author. `allowed_authors` lists those authors by login,
 such as `renovate[bot]`, or by team, such as `@acme/release-team`. Every
 configured filter category must pass. Values inside a category are
-alternatives. The author filter checks who opened the pull request, not who
-added the label.
+alternatives. The author filter checks who opened the pull request.
 
-ChatOps follows a separate rule. A commenter with the configured repository
-permission can put `@stampbot approve` or `@stampbot unapprove` alone on the
-first line of a new comment. Label filters don't apply to that command.
+To limit who can request a review, add
+`allowed_approvers = ["@octocat", "@acme/release-team"]` to the policy.
+Stampbot checks the person who applied the approval label or posted a command.
+For ChatOps, they must also meet `chatops_required_permission`. Put
+`@stampbot approve` or `@stampbot unapprove` alone on the first line of a new
+comment. The PR author, title and label filters apply only to label requests.
 
 Removing an approval label dismisses Stampbot's active reviews. A new commit
-makes the old approval stale. Stampbot approves the new head when
-`reapprove = true`, when an approval label is added again, or when an
-authorized maintainer asks for one.
+makes the old approval stale. With an approver list, an allowed actor must
+apply an approval label again or post a new command for the new commit.
+Read the [rollout and reapproval rules](docs/repository-policy.md#allowed-approvers)
+before enabling the list.
 
 The [repository policy reference](docs/repository-policy.md) lists every key,
 limit, default, and fallback.

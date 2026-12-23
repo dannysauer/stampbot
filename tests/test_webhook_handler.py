@@ -16,44 +16,8 @@ from stampbot.config import (
     RepoConfig,
 )
 from stampbot.github_client import TeamLookup
-from tests.conftest import load_fixture
-
-
-@pytest.fixture
-def mock_github_client():
-    """Create a mock GitHub client, visible to the handler and the policy resolver."""
-    with (
-        patch("stampbot.webhook_handler.github_client") as mock,
-        patch("stampbot.repo_policy.github_client", mock),
-    ):
-        # Default successful responses
-        mock.get_repo_file.return_value = None  # No config file, use defaults
-        mock.approve_pr.return_value = True
-        mock.create_pr_review_comment.return_value = True
-        mock.create_issue_comment.return_value = True
-        mock.dismiss_approval.return_value = True
-        mock.find_bot_approval_reviews.return_value = []
-        mock.get_pr_head_sha.return_value = "current-head"
-        mock.repo_has_label.return_value = True
-        mock.user_has_permission.return_value = True
-        mock.check_team_membership.return_value = TeamLookup()  # No memberships by default
-        yield mock
-
-
-def load_org_fixture(name):
-    """Load a fixture whose repository belongs to an organization."""
-    payload = load_fixture(name)
-    payload["repository"]["owner"]["type"] = "Organization"
-    return payload
-
-
-@pytest.fixture
-def webhook_handler():
-    """Create webhook handler instance."""
-    from stampbot.webhook_handler import WebhookHandler
-
-    return WebhookHandler()
-
+from stampbot.review_requests import Decision, PullRequestEvent
+from tests.conftest import load_fixture, load_org_fixture
 
 # =============================================================================
 # Ping Event Tests
@@ -601,11 +565,8 @@ async def test_pr_synchronize_reapprove_enabled_current_review_ignored(
         ("unlabeled", "bug", ["autoapprove"], False, ("none", None)),
     ],
 )
-def test_decide(webhook_handler, action, event_label, labels, reapprove, expected):
+def test_decide(action, event_label, labels, reapprove, expected):
     """Test the pure decision for every pull request action Stampbot handles."""
-    from stampbot.config import RepoConfig
-    from stampbot.webhook_handler import PullRequestEvent
-
     config = RepoConfig.from_toml(f"reapprove = {str(reapprove).lower()}")
     event = PullRequestEvent(
         action=action,
@@ -619,16 +580,13 @@ def test_decide(webhook_handler, action, event_label, labels, reapprove, expecte
         repo_config=config,
     )
 
-    decision, label = webhook_handler._decide(event)
+    decision, label = event.decide()
 
     assert (decision.value, label) == expected
 
 
-def test_decide_respects_auto_approve_disabled(webhook_handler):
+def test_decide_respects_auto_approve_disabled():
     """Test label events do nothing when label-driven approval is off."""
-    from stampbot.config import RepoConfig
-    from stampbot.webhook_handler import Decision, PullRequestEvent
-
     config = RepoConfig.from_toml("auto_approve_on_label = false")
     event = PullRequestEvent(
         action="unlabeled",
@@ -642,7 +600,7 @@ def test_decide_respects_auto_approve_disabled(webhook_handler):
         repo_config=config,
     )
 
-    assert webhook_handler._decide(event) == (Decision.NONE, None)
+    assert event.decide() == (Decision.NONE, None)
 
 
 @pytest.mark.asyncio

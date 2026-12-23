@@ -105,7 +105,7 @@ class PrincipalSet:
         """Return each listed team slug once, in listed order."""
         return list(dict.fromkeys(team.slug.casefold() for team in self.teams))
 
-    def has_any_team(self, member_slugs: list[str]) -> bool:
+    def has_any_team(self, member_slugs: Iterable[str]) -> bool:
         """Return True when any slug in ``member_slugs`` is a listed team.
 
         Args:

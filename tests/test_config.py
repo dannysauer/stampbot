@@ -789,3 +789,49 @@ def test_repo_config_cache_seconds_rejects_invalid_values(raw):
 
         with pytest.raises(ValueError, match="repo_config_cache_seconds"):
             repo_config_cache_seconds()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '"maintainer"',
+        '[""]',
+        '["@org/"]',
+        "[1]",
+        '["spaces here"]',
+        "[" + ",".join(f'"a{i}"' for i in range(MAX_PRINCIPALS + 1)) + "]",
+    ],
+)
+def test_invalid_approver_list(value: str) -> None:
+    """Reject malformed and oversized approver filters at policy load."""
+    with pytest.raises(ValueError, match="allowed_approvers"):
+        RepoConfig.from_toml("allowed_approvers = " + value)
+
+
+def test_approver_defaults_and_author_aliases_are_independent() -> None:
+    """Only the matching key replaces the service default, including an empty list."""
+    defaults = {
+        **REPO_CONFIG_DEFAULTS,
+        "allowed_approvers": ["@ops", "OPS", "@Acme/team"],
+        "allowed_authors": ["renovate[bot]"],
+    }
+    cfg = RepoConfig.from_toml('allowed_users = ["someone"]', defaults)
+    assert cfg.allowed_authors.logins == ("someone",)
+    assert cfg.allowed_approvers.logins == ("ops",)
+    assert cfg.allowed_approvers.team_slugs() == ["team"]
+    assert cfg.approver_filter_from_defaults
+
+    cfg = RepoConfig.from_toml('allowed_approvers = ["deploy[bot]"]', defaults)
+    assert cfg.allowed_approvers.logins == ("deploy[bot]",)
+    assert not cfg.allowed_approvers.teams
+    assert not cfg.approver_filter_from_defaults
+    assert cfg.allowed_authors.logins == ("renovate[bot]",)
+    assert not RepoConfig.from_toml("allowed_approvers = []", defaults).allowed_approvers
+
+
+def test_approver_org_validation() -> None:
+    """Reject foreign teams and identify the affected policy key."""
+    cfg = RepoConfig.from_toml('allowed_approvers = ["@org/release"]')
+    cfg.check_team_owner("ORG", "Organization")
+    with pytest.raises(ValueError, match="allowed_approvers"):
+        cfg.check_team_owner("another", "Organization")

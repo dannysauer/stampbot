@@ -24,10 +24,17 @@ approve_commands = ["approve", "stamp"]
 # Commands that dismiss approvals (use with @stampbot)
 unapprove_commands = ["unapprove", "unstamp"]
 
+# Optional restriction on whose label additions can trigger approval and who
+# can approve or dismiss via ChatOps. Commands also require the role above.
+# A nonempty list requires a fresh request after each push, even with reapprove.
+# Omit to inherit the service default. Use [] to clear the restriction.
+# Upgrade every replica first. Stampbot 3.0.0 and earlier ignore this key.
+# allowed_approvers = ["@octocat", "@my-org/release-team"]
+
 # --- PR Eligibility Filters ---
 # All configured filters must pass (AND logic between filter types).
 # Within each filter, any single match is sufficient (OR logic).
-# Omit or leave empty to disable that filter.
+# Omit to inherit service defaults. Use [] to disable a filter.
 
 # PR must have at least one of these labels to be eligible for auto-approval
 # required_labels = ["autoapprove"]

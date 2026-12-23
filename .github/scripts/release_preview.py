@@ -21,6 +21,7 @@ SURFACES = {
     ),
     "Webhooks, ChatOps and GitHub permissions": (
         "stampbot/webhook_handler.py",
+        "stampbot/review_requests.py",
         "stampbot/github_client.py",
         "stampbot/manifest.py",
         "stampbot/main.py",

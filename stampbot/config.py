@@ -41,6 +41,8 @@ REPO_CONFIG_DEFAULTS = {
     # PR author must be one of these logins or a member of one of these teams.
     # CODEOWNERS syntax: "renovate[bot]", "@octocat", or "@org/team-slug".
     "allowed_authors": [],
+    # Who may request a review by applying an approval label or using ChatOps.
+    "allowed_approvers": [],
     # Deprecated aliases of allowed_authors: logins only, and teams only.
     "allowed_users": [],
     "allowed_teams": [],
@@ -178,6 +180,7 @@ class RepoConfig:
         allowed_users: list[str] | None = None,
         allowed_teams: list[str] | None = None,
         config_error: str | None = None,
+        allowed_approvers: list[str] | None = None,
     ):
         """Initialize repo configuration.
 
@@ -197,6 +200,8 @@ class RepoConfig:
             allowed_teams: Deprecated alias of ``allowed_authors`` for teams;
                 bare slugs mean the repository owner's organization
             config_error: Config error message if config was invalid
+            allowed_approvers: Logins and teams allowed to request label approvals
+                or to issue approval and dismissal commands
         """
         self.approval_labels = self._validate_string_list(
             approval_labels, "approval_labels", maximum=MAX_LABEL_COUNT
@@ -228,6 +233,11 @@ class RepoConfig:
         self.allowed_authors, self.deprecated_settings = self._parse_author_filter(
             allowed_authors, allowed_users, allowed_teams
         )
+        self.allowed_approvers = parse_principals(
+            [] if allowed_approvers is None else allowed_approvers, "allowed_approvers"
+        )
+        self.approver_filter_from_defaults = False
+        self.approver_filter_source = SERVICE_DEFAULTS_SOURCE
         # True when the author filter came from service defaults, not a policy file.
         self.author_filter_from_defaults = False
         # Plain description of where the author filter came from, for messages.
@@ -280,7 +290,7 @@ class RepoConfig:
         return merged, deprecated
 
     def check_team_owner(self, owner_login: str | None, owner_type: str | None = None) -> None:
-        """Reject an author-filter team outside the repository owner's organization.
+        """Reject author and approver teams outside the repository owner's organization.
 
         A repository owned by a personal account skips the check: GitHub has no
         teams there, so Stampbot ignores team entries and says so instead.
@@ -294,6 +304,12 @@ class RepoConfig:
         """
         if owner_type == "User":
             return
+        try:
+            self.allowed_approvers.check_team_owner(owner_login, self.approver_filter_source)
+        except ValueError as error:
+            if self.approver_filter_from_defaults:
+                raise RedactedConfigError(DEFAULTS_INVALID, detail=str(error)) from error
+            raise
         try:
             self.allowed_authors.check_team_owner(owner_login, self.author_filter_source)
         except ValueError as error:
@@ -598,10 +614,12 @@ class RepoConfig:
             required_labels=merged.get("required_labels", []),
             required_title_patterns=title_patterns,
             allowed_authors=merged.get("allowed_authors"),
+            allowed_approvers=merged.get("allowed_approvers"),
             allowed_users=merged.get("allowed_users"),
             allowed_teams=merged.get("allowed_teams"),
         )
         repo_config.author_filter_from_defaults = author_filter_from_defaults
+        repo_config.approver_filter_from_defaults = "allowed_approvers" not in repo_settings
         if not author_filter_from_defaults:
             # An empty deprecated key in a policy file still replaces the
             # default filter, so its presence counts as use.
@@ -629,10 +647,12 @@ class RepoConfig:
             required_labels=defaults["required_labels"],
             required_title_patterns=defaults["required_title_patterns"],
             allowed_authors=defaults["allowed_authors"],
+            allowed_approvers=defaults["allowed_approvers"],
             allowed_users=defaults["allowed_users"],
             allowed_teams=defaults["allowed_teams"],
         )
         repo_config.author_filter_from_defaults = True
+        repo_config.approver_filter_from_defaults = True
         return repo_config
 
     @classmethod

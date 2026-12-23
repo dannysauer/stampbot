@@ -10,12 +10,13 @@ described there supplies policy when no file exists.
 
 ## Who can cause an approval
 
-Stampbot approves through two paths, and each path checks a different person.
+Stampbot checks who requested the review on both paths when you restrict
+approvers. Label approvals can also depend on who opened the PR.
 
 | Path | Who triggers it | What Stampbot checks |
 | --- | --- | --- |
-| Label approval | Anyone who can add labels to the pull request. GitHub gives that ability to people with triage access or higher. While the label stays on, reopening the pull request or, with `reapprove = true`, pushing a commit can also approve. | The approval label, then every configured filter: `required_labels`, `required_title_patterns`, and `allowed_authors`. |
-| ChatOps command | Someone who comments `@stampbot` followed by one of the `approve_commands`. | Only the commenter's repository permission, against `chatops_required_permission`. Filters don't apply. |
+| Label approval | The person or App applying an approval label. | Check the sender against `allowed_approvers` when configured. The PR must also pass `required_labels`, `required_title_patterns` and `allowed_authors`. |
+| ChatOps approval or dismissal | The author of a new command comment. | Check their GitHub role against `chatops_required_permission` and their identity against `allowed_approvers` when configured. PR eligibility filters apply only to label requests. |
 
 `allowed_authors` checks who opened the pull request. It doesn't check who
 added the label.
@@ -47,7 +48,7 @@ so a corrected file applies on the next event.
 | --- | --- | --- | --- |
 | `approval_labels` | list of strings | `["autoapprove", "stamp"]` | Labels that trigger approval. Removing any configured approval label can dismiss active Stampbot approvals. |
 | `auto_approve_on_label` | boolean | `true` | Enables label-driven approval and dismissal on label removal. |
-| `reapprove` | boolean | `false` | Lets a `synchronize` event approve a new head when an approval label remains. With `false`, a new head is approved only by a later `labeled` or `reopened` event or a ChatOps command. |
+| `reapprove` | boolean | `false` | Allows a push to renew an existing label approval only when the effective `allowed_approvers` list is empty. |
 | `chatops_enabled` | boolean | `true` | Enables `@stampbot` commands in pull request issue and review comments. |
 | `chatops_required_permission` | enum | `maintain` | Minimum permission for approve and unapprove commands: `none`, `read`, `triage`, `write`, `maintain`, or `admin`. |
 | `approve_commands` | list of strings | `["approve", "stamp"]` | Words that create approval after `@stampbot`. |
@@ -55,6 +56,7 @@ so a corrected file applies on the next event.
 | `required_labels` | list of strings | `[]` | At least one listed label must be present for label approval. |
 | `required_title_patterns` | list of regex strings | `[]` | At least one Python-compatible expression must match the title. At most 20 patterns; each is limited to 256 characters. |
 | `allowed_authors` | list of logins and teams | `[]` | The pull request author must be listed by login or belong to a listed team. See [Author entries](#author-entries). |
+| `allowed_approvers` | list of logins and teams | `[]` | Limit who can request approval by label or issue an approve or unapprove command. See [Allowed approvers](#allowed-approvers). |
 | `allowed_users` | list of logins | `[]` | Deprecated. Merged into `allowed_authors`. |
 | `allowed_teams` | list of teams | `[]` | Deprecated. Merged into `allowed_authors`. A bare `team-slug` means a team in the repository owner's organization. |
 
@@ -72,6 +74,50 @@ Put `@stampbot` and one command word alone on the first line of a new comment,
 without indentation. Add explanations on later lines. Custom command words
 may contain letters, digits and underscores. Stampbot ignores lines with
 extra words or punctuation and never runs commands on edits or deletions.
+
+### Allowed approvers
+
+**Requires Stampbot 3.1.0 or later.** Earlier versions ignore this key.
+[Upgrade and verify all replicas](operations.md#enable-allowed_approvers-on-stampbot-31-or-later)
+before enabling the list.
+
+Use this policy in an organization named `acme` when Renovate opens the PRs
+and a release engineer decides when to approve them.
+
+```toml
+approval_labels = ["autoapprove"]
+required_labels = ["dependencies"]
+allowed_authors = ["renovate[bot]"]
+allowed_approvers = ["@octocat", "@acme/release-team"]
+chatops_required_permission = "maintain"
+```
+
+On a Renovate PR carrying `dependencies`, Octocat or a member of the release
+team can apply `autoapprove`. If Renovate itself applies that label, Stampbot
+ignores the request unless you also list `renovate[bot]` in `allowed_approvers`.
+To use ChatOps on any PR, including their own, an allowed approver must also
+have Maintain or Admin access in this example. Set `chatops_enabled = false`
+to require the label path and its PR filters for every approval.
+
+The list uses the [login and team syntax](#author-entries) below and has its
+own limit of 100 distinct entries. An explicit list replaces the service
+default for this key. An empty list removes the restriction. Membership must
+be confirmed unless the login matches directly. On personal repositories
+only logins can match. The list leaves `@stampbot help` available and never
+prevents a label removal from dismissing an approval.
+
+Stampbot ignores an unverified requester without posting a denial comment.
+If you use teams, check the team slug and the App's Members read permission.
+With tracing enabled, look for `approver_not_allowed` in `webhook.result`
+for labels or `chatops.result` for commands. A `chatops.result` of
+`forbidden` means the role check failed first.
+
+**Request a new review after a push.** With a nonempty list, only the event
+that adds the specific approval label identifies who applied it. An open,
+reopen, push or unrelated label event cannot grant approval, even with
+`reapprove = true`. Have an allowed actor remove and reapply the label or
+post a new approval command. With no restriction, existing label behavior
+continues, including approval on open or reopen with an approval label.
 
 ### Author entries
 
@@ -100,7 +146,8 @@ Stampbot checks team membership only when the author isn't listed by login,
 and stops at the first team that matches. Each team it checks costs two GitHub
 API calls.
 
-Two team problems show up only when Stampbot checks a pull request:
+The following diagnostics apply to author filters. Approver checks use the
+[denial behavior above](#allowed-approvers).
 
 | Problem | What Stampbot does |
 | --- | --- |
@@ -165,8 +212,8 @@ two required labels. Its title must match one expression. Renovate, Dependabot,
 or a member of `platform-automation` must have opened it. The bots are listed
 by login because they can't be team members.
 
-These filters apply only to label approval. ChatOps uses the commenter's
-repository permission.
+These PR filters apply only to label approval. ChatOps checks the commenter's
+repository permission and any [approver restriction](#allowed-approvers).
 
 ### Title-pattern limits
 
@@ -190,7 +237,7 @@ When Stampbot loads a policy, it checks:
 - `chatops_required_permission` against the permission list
 - that `approve_commands` and `unapprove_commands` are lists of strings
 - the type, count, length, and syntax of `required_title_patterns`
-- the format, count, and length of every author entry
+- the format, count, and length of author and approver entries
 - that every team belongs to the repository owner's organization
 
 Unknown keys can be ignored, so check each spelling against the key table.
