@@ -5,17 +5,16 @@
 
 import hashlib
 import hmac
-import re
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi.concurrency import run_in_threadpool
 from opentelemetry.trace import Span
 
+from stampbot.chatops import ChatOpsRequest, format_help_message, parse_chatops_request
 from stampbot.config import (
     AUTHOR_NOT_ALLOWED,
-    OPERATOR_DEFAULTS_FIX,
-    SERVICE_DEFAULTS_SOURCE,
     RepoConfig,
     repo_config_cache_seconds,
     settings,
@@ -32,31 +31,53 @@ from stampbot.metrics import (
     webhook_events_total,
 )
 from stampbot.repo_policy import RepoPolicyResolver, is_allowed_approver
-from stampbot.review_requests import Decision, PullRequestEvent, chatops_sender, sender_login
+from stampbot.review_requests import (
+    Decision,
+    EventContext,
+    PullRequestEvent,
+    TeamProblem,
+    sender_login,
+)
 from stampbot.telemetry import add_span_attributes, create_span, set_span_error, set_span_ok
 
 logger = get_logger(__name__)
-
-# Security: Maximum length for user-controlled strings to prevent DoS
-MAX_COMMENT_LENGTH = 65536  # 64KB - generous but prevents abuse
 
 # Pull request actions that can change Stampbot's review state. Every other
 # action returns before any GitHub request is made.
 PULL_REQUEST_ACTIONS = frozenset({"opened", "reopened", "labeled", "synchronize", "unlabeled"})
 
-NO_ACTION = {"status": "ignored", "message": "No action needed"}
+NO_ACTION = ("ignored", "No action needed")  # response status and message
 DISMISS_FAILED = "dismiss_failed"
 
 
-def _dismissal_result(success: bool) -> dict[str, str]:
-    """Distinguish a failed revocation from other handler-level errors."""
+@dataclass(frozen=True)
+class Outcome:
+    """How an event ended, for the webhook response and the handler's span."""
+
+    status: str
+    message: str
+    attributes: dict[str, Any]
+    error_code: str | None = None
+
+    def close(self, span: Span | None) -> dict[str, Any]:
+        """Record the outcome on the handler's span and return the response."""
+        add_span_attributes(span, self.attributes)
+        set_span_ok(span)
+        response = {"status": self.status, "message": self.message}
+        return {**response, "error_code": self.error_code} if self.error_code else response
+
+
+def _dismissal(attributes: dict[str, Any], success: bool) -> Outcome:
+    """Report a dismissal, marking a failed one apart from other handler errors."""
     if success:
-        return {"status": "success", "message": "Approvals dismissed"}
-    return {
-        "status": "error",
-        "message": "Failed to dismiss approvals",
-        "error_code": DISMISS_FAILED,
-    }
+        return Outcome("success", "Approvals dismissed", attributes)
+    return Outcome("error", "Failed to dismiss approvals", attributes, DISMISS_FAILED)
+
+
+def _count_command(command: str, success: bool) -> None:
+    """Count one ChatOps command that Stampbot carried out or failed to."""
+    status = "success" if success else "failure"
+    chatops_commands_total.labels(command=command, status=status).inc()
 
 
 class WebhookHandler:
@@ -175,136 +196,106 @@ class WebhookHandler:
         """
         action = payload.get("action")
         pr = payload.get("pull_request", {})
-        pr_number = pr.get("number")
-        repo = payload.get("repository", {})
-        repo_full_name = repo.get("full_name")
-        repo_default_branch = repo.get("default_branch") or "main"
-        repo_owner = repo.get("owner", {})
-        owner_login = repo_owner.get("login")
-        owner_type = repo_owner.get("type")
-        installation_id = payload.get("installation", {}).get("id")
-
         with create_span(
             "webhook.handle_pull_request",
             {
-                "github.repo": repo_full_name or "unknown",
-                "github.pr_number": pr_number or 0,
+                "github.repo": payload.get("repository", {}).get("full_name") or "unknown",
+                "github.pr_number": pr.get("number") or 0,
                 "github.action": action or "unknown",
             },
         ) as span:
-            if not all([pr_number, repo_full_name, installation_id]):
+            context = EventContext.from_payload(payload, pr.get("number"))
+            if context is None:
                 logger.warning("Missing required fields in PR event")
-                add_span_attributes(span, {"webhook.result": "missing_fields"})
-                set_span_ok(span)
-                return {"status": "error", "message": "Missing required fields"}
+                return Outcome(
+                    "error", "Missing required fields", {"webhook.result": "missing_fields"}
+                ).close(span)
 
             if action not in PULL_REQUEST_ACTIONS:
                 # Edits, review requests, closes, and similar actions never change
                 # review state, so they must not cost a policy read.
-                add_span_attributes(span, {"webhook.result": "action_ignored"})
-                set_span_ok(span)
-                return {"status": "ignored", "message": f"Action {action} not handled"}
+                return Outcome(
+                    "ignored", f"Action {action} not handled", {"webhook.result": "action_ignored"}
+                ).close(span)
 
-            repo_config = await self._policy.get(
-                installation_id,
-                repo_full_name,
-                repo_default_branch,
-                owner_login,
-                owner_type,
-            )
-
+            repo_config = await self._policy.get(context)
             if repo_config.config_error:
-                logger.warning(
-                    "Invalid Stampbot configuration for %s: %s",
-                    repo_full_name,
-                    repo_config.config_error,
-                    extra={"repo": repo_full_name, "error": repo_config.config_error},
-                )
-                add_span_attributes(
-                    span,
-                    {
-                        "webhook.result": "config_error",
-                        "webhook.config_error": repo_config.config_error,
-                    },
-                )
-
-                if action == "opened":
-                    await run_in_threadpool(
-                        github_client.create_pr_review_comment,
-                        installation_id,
-                        repo_full_name,
-                        pr_number,
-                        (
-                            "Stampbot configuration error:\n\n"
-                            f"{repo_config.config_error}\n\n"
-                            "Please fix the configuration to re-enable automation."
-                        ),
-                    )
-
-                set_span_ok(span)
-                return {
-                    "status": "error",
-                    "message": "Invalid repository configuration",
-                }
+                return (
+                    await self._report_config_error(context, action, repo_config.config_error)
+                ).close(span)
 
             event = PullRequestEvent(
+                **vars(context),
                 action=action,
-                installation_id=installation_id,
-                repo_full_name=repo_full_name,
-                pr_number=pr_number,
-                owner_login=owner_login,
-                owner_type=owner_type,
                 pr=pr,
                 event_label=payload.get("label", {}).get("name"),
                 repo_config=repo_config,
             )
-
-            decision, label = event.decide()
-            if decision is Decision.APPROVE and label:
-                if not await is_allowed_approver(
-                    repo_config.allowed_approvers,
-                    sender_login(payload.get("sender")),
-                    installation_id,
-                    owner_login,
-                    owner_type,
-                ):
-                    add_span_attributes(span, {"webhook.result": "approver_not_allowed"})
-                    set_span_ok(span)
-                    return {"status": "ignored", "message": "Label sender is not allowed"}
-                result = await self._approve_for_label(span, event, label)
-            elif decision is Decision.REFRESH and label:
-                result = await self._refresh_for_label(span, event, label)
-            elif decision is Decision.DISMISS and label:
-                result = await self._dismiss_for_label(span, event, label)
-            else:
-                add_span_attributes(span, {"webhook.result": "no_action"})
-                set_span_ok(span)
-                result = dict(NO_ACTION)
-
+            result = await self._act_on_labels(event, sender_login(payload.get("sender")))
             if action == "opened":
                 # This only produces an operator warning, so it runs after the
                 # review decision instead of delaying it.
                 await self._warn_missing_approval_labels(event)
+            return result.close(span)
 
-            return result
-
-    @staticmethod
-    def _team_fix(config: RepoConfig, fix: str) -> str:
-        """Return the fix for a team problem, aimed at whoever can apply it.
+    async def _report_config_error(
+        self, context: EventContext, action: str, config_error: str
+    ) -> Outcome:
+        """Refuse an event for a repository whose policy can't be used.
 
         Args:
-            config: Repository policy.
-            fix: What to change when the rule is in a policy file.
+            context: Pull request the event is about
+            action: Webhook action
+            config_error: Error that repository users may see
 
         Returns:
-            ``fix``, or a pointer to the Stampbot operator when the rule is in
-            the service-wide defaults.
+            How the event ended
         """
-        if config.author_filter_from_defaults:
-            return OPERATOR_DEFAULTS_FIX
-        return fix
+        logger.warning(
+            "Invalid Stampbot configuration for %s: %s",
+            context.repo_full_name,
+            config_error,
+            extra={"repo": context.repo_full_name, "error": config_error},
+        )
+        body = (
+            "Stampbot configuration error:\n\n"
+            f"{config_error}\n\n"
+            "Please fix the configuration to re-enable automation."
+        )
+        if action == "opened":
+            await run_in_threadpool(github_client.create_pr_review_comment, *context.target, body)
+        return Outcome(
+            "error",
+            "Invalid repository configuration",
+            {"webhook.result": "config_error", "webhook.config_error": config_error},
+        )
 
-    async def _report_team_problem(self, event: PullRequestEvent, problem: str, fix: str) -> None:
+    async def _act_on_labels(self, event: PullRequestEvent, sender: str | None) -> Outcome:
+        """Approve, refresh, or dismiss as the event's labels ask.
+
+        Args:
+            event: Pull request event
+            sender: Verified login of whoever caused the event
+
+        Returns:
+            How the event ended
+        """
+        decision, label = event.decide()
+        if decision is Decision.APPROVE and label:
+            if not await is_allowed_approver(event.repo_config.allowed_approvers, sender, event):
+                return Outcome(
+                    "ignored",
+                    "Label sender is not allowed",
+                    {"webhook.result": "approver_not_allowed"},
+                )
+            return await self._approve_for_label(event, label)
+        if decision is Decision.REFRESH and label:
+            return await self._refresh_for_label(event, label)
+        if decision is Decision.DISMISS and label:
+            return await self._dismiss_for_label(event, label)
+        return Outcome(*NO_ACTION, {"webhook.result": "no_action"})
+
+    async def _report_team_problem(self, event: PullRequestEvent, problem: TeamProblem) -> None:
         """Tell the pull request why a team rule kept Stampbot from approving.
 
         Only an added approval label or a reopened pull request gets a comment,
@@ -313,53 +304,35 @@ class WebhookHandler:
 
         Args:
             event: Pull request event whose approval was blocked.
-            problem: What's wrong with the team rule, as a clause.
-            fix: What to change, in one or two sentences.
+            problem: What's wrong with the team rule and how to fix it.
         """
         source = event.repo_config.author_filter_source
         logger.warning(
             "Team rule in %s blocked approval of PR #%d: %s",
             source,
             event.pr_number,
-            problem,
-            extra={"repo": event.repo_full_name, "pr_number": event.pr_number},
+            problem.cause,
+            extra=event.log_fields,
         )
         requested = event.action == "reopened" or (
             event.action == "labeled" and event.event_label in event.repo_config.approval_labels
         )
-        if not requested:
-            return
-        body = (
-            f"Someone added a team restriction in {source}, but {problem}, "
-            f"so I didn't approve this pull request.\n\n{fix}"
-        )
-        await run_in_threadpool(
-            github_client.create_issue_comment,
-            event.installation_id,
-            event.repo_full_name,
-            event.pr_number,
-            body,
-        )
+        if requested:
+            await run_in_threadpool(
+                github_client.create_issue_comment, *event.target, problem.comment(source)
+            )
 
-    async def _refresh_for_label(
-        self, span: Span | None, event: PullRequestEvent, label: str
-    ) -> dict[str, Any]:
+    async def _refresh_for_label(self, event: PullRequestEvent, label: str) -> Outcome:
         """Approve again only when a prior Stampbot approval no longer covers the head.
 
         Args:
-            span: Active tracing span (None if tracing disabled)
             event: Pull request event
             label: Approval label present on the pull request
 
         Returns:
-            Response dictionary
+            How the event ended
         """
-        reviews = await run_in_threadpool(
-            github_client.find_bot_approval_reviews,
-            event.installation_id,
-            event.repo_full_name,
-            event.pr_number,
-        )
+        reviews = await run_in_threadpool(github_client.find_bot_approval_reviews, *event.target)
         if reviews is None:
             # GitHub could not be read. Approving may create a duplicate that
             # the cleanup removes; skipping could miss an approval for good.
@@ -367,78 +340,35 @@ class WebhookHandler:
                 "Could not read reviews for PR #%d in %s; approving without a refresh check",
                 event.pr_number,
                 event.repo_full_name,
-                extra={"repo": event.repo_full_name, "pr_number": event.pr_number},
+                extra=event.log_fields,
             )
-        elif not self._approval_needs_refresh(reviews, event.head_sha):
-            add_span_attributes(span, {"webhook.result": "no_action"})
-            set_span_ok(span)
-            return dict(NO_ACTION)
-        return await self._approve_for_label(span, event, label, skip_existing_check=True)
+        elif not reviews or self._active_approvals_for_head(reviews, event.head_sha):
+            # Stampbot never approved, or its approval still covers the head.
+            return Outcome(*NO_ACTION, {"webhook.result": "no_action"})
+        return await self._approve_for_label(event, label, skip_existing_check=True)
 
     async def _approve_for_label(
         self,
-        span: Span | None,
         event: PullRequestEvent,
         label: str,
         skip_existing_check: bool = False,
-    ) -> dict[str, Any]:
+    ) -> Outcome:
         """Approve a pull request that carries an approval label, if it is eligible.
 
         Args:
-            span: Active tracing span (None if tracing disabled)
             event: Pull request event
             label: Approval label that triggered the approval
             skip_existing_check: Whether the caller already checked for an active approval
 
         Returns:
-            Response dictionary
+            How the event ended
         """
-        config = event.repo_config
-        pr_title = event.pr.get("title", "")
         pr_author = event.pr.get("user", {}).get("login", "")
-
-        author_team_slugs: list[str] | None = None
-        team_problem: tuple[str, str] | None = None
-        if config.needs_team_check(pr_author) and event.owner_type == "User":
-            teams = ", ".join(
-                f"`{team.display(event.owner_login)}`" for team in config.allowed_authors.teams
-            )
-            team_problem = (
-                "GitHub doesn't support teams on personal accounts",
-                self._team_fix(
-                    config,
-                    f"I ignored {teams}. Replace it with the logins of the people whose pull "
-                    "requests Stampbot should approve, such as `octocat`.",
-                ),
-            )
-        elif config.needs_team_check(pr_author) and event.owner_login:
-            lookup = await run_in_threadpool(
-                github_client.check_team_membership,
-                event.installation_id,
-                event.owner_login,
-                pr_author,
-                config.allowed_authors.team_slugs(),
-            )
-            author_team_slugs = list(lookup.member_of)
-            if lookup.missing:
-                missing = (
-                    "one of the teams it lists"
-                    if config.author_filter_from_defaults
-                    else f"the team `@{event.owner_login}/{lookup.missing[0]}`"
-                )
-                team_problem = (
-                    f"I can't find {missing}",
-                    self._team_fix(
-                        config,
-                        "Check the spelling of the team name. If it's correct, make sure "
-                        "the Stampbot GitHub App has read access to organization members.",
-                    ),
-                )
-
+        author_team_slugs, team_problem = await self._look_up_author_teams(event, pr_author)
         is_eligible, reason = await run_in_threadpool(
-            config.is_pr_eligible,
+            event.repo_config.is_pr_eligible,
             event.labels,
-            pr_title,
+            event.pr.get("title", ""),
             pr_author,
             author_team_slugs,
         )
@@ -447,91 +377,92 @@ class WebhookHandler:
                 "PR #%d not eligible for auto-approval: %s",
                 event.pr_number,
                 reason,
-                extra={
-                    "repo": event.repo_full_name,
-                    "pr_number": event.pr_number,
-                    "pr_author": pr_author,
-                    "reason": reason,
-                },
-            )
-            add_span_attributes(
-                span,
-                {"webhook.result": "not_eligible", "webhook.ineligible_reason": reason},
+                extra={**event.log_fields, "pr_author": pr_author, "reason": reason},
             )
             if team_problem and reason == AUTHOR_NOT_ALLOWED:
-                await self._report_team_problem(event, *team_problem)
-            set_span_ok(span)
-            return {"status": "ignored", "message": f"PR not eligible: {reason}"}
+                await self._report_team_problem(event, team_problem)
+            return Outcome(
+                "ignored",
+                f"PR not eligible: {reason}",
+                {"webhook.result": "not_eligible", "webhook.ineligible_reason": reason},
+            )
 
         logger.info(
             "PR #%d has approval label: %s",
             event.pr_number,
             label,
-            extra={"repo": event.repo_full_name, "pr_number": event.pr_number, "label": label},
+            extra={**event.log_fields, "label": label},
         )
-
         success = await self._approve_pr(
-            event.installation_id,
-            event.repo_full_name,
-            event.pr_number,
+            event,
             f"Auto-approved by Stampbot (label: {label})",
             "label",
             skip_existing_check=skip_existing_check,
             head_sha=event.head_sha,
         )
-
-        add_span_attributes(
-            span,
+        return Outcome(
+            "success" if success else "error",
+            f"PR approved via label: {label}" if success else "Failed to approve PR",
             {
                 "webhook.result": "approved" if success else "approval_failed",
                 "webhook.trigger_label": label,
             },
         )
-        set_span_ok(span)
 
-        return {
-            "status": "success" if success else "error",
-            "message": f"PR approved via label: {label}" if success else "Failed to approve PR",
-        }
+    async def _look_up_author_teams(
+        self, event: PullRequestEvent, pr_author: str
+    ) -> tuple[list[str] | None, TeamProblem | None]:
+        """Check the author against the teams in the author filter, if that matters.
 
-    async def _dismiss_for_label(
-        self, span: Span | None, event: PullRequestEvent, label: str
-    ) -> dict[str, Any]:
+        Args:
+            event: Pull request event
+            pr_author: Pull request author's login
+
+        Returns:
+            The listed teams the author belongs to, or None when no lookup ran,
+            and the problem when a team rule can't work.
+        """
+        config = event.repo_config
+        if not config.needs_team_check(pr_author):
+            return None, None
+        if event.owner_type == "User":
+            return None, TeamProblem.personal_account(event)
+        if not event.owner_login:
+            return None, None
+        lookup = await run_in_threadpool(
+            github_client.check_team_membership,
+            event.installation_id,
+            event.owner_login,
+            pr_author,
+            config.allowed_authors.team_slugs(),
+        )
+        problem = TeamProblem.not_found(event, lookup.missing[0]) if lookup.missing else None
+        return list(lookup.member_of), problem
+
+    async def _dismiss_for_label(self, event: PullRequestEvent, label: str) -> Outcome:
         """Dismiss Stampbot approvals after an approval label was removed.
 
         Args:
-            span: Active tracing span (None if tracing disabled)
             event: Pull request event
             label: Approval label that was removed
 
         Returns:
-            Response dictionary
+            How the event ended
         """
         logger.info(
             "Approval label %s removed from PR #%d",
             label,
             event.pr_number,
-            extra={"repo": event.repo_full_name, "pr_number": event.pr_number, "label": label},
+            extra={**event.log_fields, "label": label},
         )
-
-        success = await self._dismiss_approvals(
-            event.installation_id,
-            event.repo_full_name,
-            event.pr_number,
-            f"Label {label} removed",
-            "label_removed",
-        )
-
-        add_span_attributes(
-            span,
+        success = await self._dismiss_approvals(event, f"Label {label} removed", "label_removed")
+        return _dismissal(
             {
                 "webhook.result": "dismissed" if success else "dismiss_failed",
                 "webhook.removed_label": label,
             },
+            success,
         )
-        set_span_ok(span)
-
-        return _dismissal_result(success)
 
     async def _warn_missing_approval_labels(self, event: PullRequestEvent) -> None:
         """Warn when a configured approval label does not exist in the repository.
@@ -547,10 +478,7 @@ class WebhookHandler:
             if label in present:
                 continue
             label_exists = await run_in_threadpool(
-                github_client.repo_has_label,
-                event.installation_id,
-                event.repo_full_name,
-                label,
+                github_client.repo_has_label, event.installation_id, event.repo_full_name, label
             )
             if label_exists is False:
                 logger.warning(
@@ -559,25 +487,6 @@ class WebhookHandler:
                     event.repo_full_name,
                     extra={"repo": event.repo_full_name, "label": label},
                 )
-
-    def _approval_needs_refresh(
-        self,
-        reviews: list[BotReview],
-        head_sha: str | None,
-    ) -> bool:
-        """Check whether prior Stampbot approval state should be refreshed.
-
-        Args:
-            reviews: Bot approval reviews.
-            head_sha: Current PR head SHA.
-
-        Returns:
-            True when a prior approval exists but no active approval applies to the current head.
-        """
-        if not reviews:
-            return False
-
-        return not self._has_current_active_approval(reviews, head_sha)
 
     def _active_approvals_for_head(
         self,
@@ -616,22 +525,6 @@ class WebhookHandler:
             if review["state"] == "APPROVED" and covers_head(review)
         )
 
-    def _has_current_active_approval(
-        self,
-        reviews: list[BotReview],
-        head_sha: str | None,
-    ) -> bool:
-        """Check whether Stampbot already approved the current pull request head.
-
-        Args:
-            reviews: Bot approval reviews.
-            head_sha: Current PR head SHA.
-
-        Returns:
-            True when an active approval covers the current head.
-        """
-        return bool(self._active_approvals_for_head(reviews, head_sha))
-
     async def _handle_pr_comment(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Handle PR comment events for chatops.
 
@@ -641,338 +534,175 @@ class WebhookHandler:
         Returns:
             Response dictionary
         """
-        if payload.get("action") != "created":
-            return {"status": "ignored", "message": "Not a new comment"}
-
-        comment = payload.get("comment")
-        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
-            return {"status": "ignored", "message": "Missing comment body"}
-        comment_body = comment["body"]
-
-        # Security: limit comment length to prevent DoS
-        if len(comment_body) > MAX_COMMENT_LENGTH:
-            return {"status": "ignored", "message": "Comment too long"}
-
-        first_line = comment_body.partition("\n")[0].lower()
-        if "@stampbot" not in first_line:
-            return {"status": "ignored", "message": "Bot not mentioned"}
-
-        # Require an unindented command on its own first line. Later lines can
-        # explain it, but quoted messages and code samples cannot invoke it.
-        command_match = re.fullmatch(r"@stampbot[ \t]+(\w+)[ \t]*\r?", first_line)
-        if not command_match:
-            chatops_commands_total.labels(command="none", status="ignored").inc()
-            return {"status": "ignored", "message": "No command found"}
-        command = command_match.group(1)
-
-        commenter = chatops_sender(payload.get("sender"), comment.get("user"))
-        if not commenter:
-            return {"status": "ignored", "message": "Cannot verify comment author"}
-        app = comment.get("performed_via_github_app")
-        if isinstance(app, dict) and str(app.get("id")) == str(settings.app_id):
-            return {"status": "ignored", "message": "Own comment"}
-
-        # Extract PR info
-        if "pull_request" in payload.get("issue", {}):
-            pr_url = payload["issue"]["pull_request"]["url"]
-            # Extract PR number from URL
-            pr_number = int(pr_url.split("/")[-1])
-        elif "pull_request" in payload:
-            pr_number = payload["pull_request"]["number"]
-        else:
-            return {"status": "error", "message": "Not a PR comment"}
-
-        repo = payload.get("repository", {})
-        repo_full_name = repo.get("full_name")
-        repo_default_branch = repo.get("default_branch") or "main"
-        repo_owner = repo.get("owner", {})
-        owner_login = repo_owner.get("login")
-        owner_type = repo_owner.get("type")
-        installation_id = payload.get("installation", {}).get("id")
+        request = parse_chatops_request(payload)
+        if not isinstance(request, ChatOpsRequest):
+            return request
 
         with create_span(
             "webhook.handle_chatops",
             {
-                "github.repo": repo_full_name or "unknown",
-                "github.pr_number": pr_number,
-                "chatops.commenter": commenter,
+                "github.repo": payload.get("repository", {}).get("full_name") or "unknown",
+                "github.pr_number": request.pr_number,
+                "chatops.commenter": request.commenter,
             },
         ) as span:
-            if not all([pr_number, repo_full_name, installation_id]):
+            context = EventContext.from_payload(payload, request.pr_number)
+            if context is None:
                 logger.warning("Missing required fields in comment event")
-                add_span_attributes(span, {"chatops.result": "missing_fields"})
-                set_span_ok(span)
-                return {"status": "error", "message": "Missing required fields"}
+                return Outcome(
+                    "error", "Missing required fields", {"chatops.result": "missing_fields"}
+                ).close(span)
 
-            repo_config = await self._policy.get(
-                installation_id,
-                repo_full_name,
-                repo_default_branch,
-                owner_login,
-                owner_type,
-            )
-
+            repo_config = await self._policy.get(context)
             if repo_config.config_error:
-                add_span_attributes(
-                    span,
+                return Outcome(
+                    "error",
+                    "Invalid repository configuration",
                     {
                         "chatops.result": "config_error",
                         "chatops.config_error": repo_config.config_error,
                     },
-                )
-                set_span_ok(span)
-                return {
-                    "status": "error",
-                    "message": "Invalid repository configuration",
-                }
-
+                ).close(span)
             if not repo_config.chatops_enabled:
-                add_span_attributes(span, {"chatops.result": "disabled"})
-                set_span_ok(span)
-                return {"status": "ignored", "message": "Chatops not enabled"}
+                return Outcome(
+                    "ignored", "Chatops not enabled", {"chatops.result": "disabled"}
+                ).close(span)
 
-            add_span_attributes(span, {"chatops.command": command})
+            add_span_attributes(span, {"chatops.command": request.command})
+            return (await self._run_command(context, request, repo_config)).close(span)
 
-            if command == "help":
-                success = await self._post_help(
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
-                    repo_config,
-                )
-
-                chatops_commands_total.labels(
-                    command="help",
-                    status="success" if success else "failure",
-                ).inc()
-
-                add_span_attributes(
-                    span, {"chatops.result": "help_posted" if success else "help_failed"}
-                )
-                set_span_ok(span)
-
-                return {
-                    "status": "success" if success else "error",
-                    "message": "Help message posted" if success else "Failed to post help message",
-                }
-
-            if command in repo_config.approve_commands + repo_config.unapprove_commands:
-                has_permission = await run_in_threadpool(
-                    github_client.user_has_permission,
-                    installation_id,
-                    repo_full_name,
-                    commenter,
-                    repo_config.chatops_required_permission,
-                )
-                if not has_permission:
-                    denial = ("forbidden", "Insufficient permissions for ChatOps commands")
-                elif not await is_allowed_approver(
-                    repo_config.allowed_approvers,
-                    commenter,
-                    installation_id,
-                    owner_login,
-                    owner_type,
-                ):
-                    denial = ("approver_not_allowed", "Commenter is not an allowed approver")
-                else:
-                    denial = None
-
-                if denial:
-                    reason, message = denial
-                    chatops_commands_total.labels(command=command, status="forbidden").inc()
-                    add_span_attributes(
-                        span,
-                        {
-                            "chatops.result": reason,
-                            "chatops.required_permission": repo_config.chatops_required_permission,
-                        },
-                    )
-                    set_span_ok(span)
-                    return {"status": "ignored", "message": message}
-
-            # Handle approve commands
-            if command in repo_config.approve_commands:
-                head_sha = await run_in_threadpool(
-                    github_client.get_pr_head_sha,
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
-                )
-                success = await self._approve_pr(
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
-                    f"Approved by @{commenter} via chatops",
-                    "chatops",
-                    head_sha=head_sha,
-                )
-
-                chatops_commands_total.labels(
-                    command="approve",
-                    status="success" if success else "failure",
-                ).inc()
-
-                add_span_attributes(
-                    span, {"chatops.result": "approved" if success else "approval_failed"}
-                )
-                set_span_ok(span)
-
-                return {
-                    "status": "success" if success else "error",
-                    "message": "PR approved" if success else "Failed to approve PR",
-                }
-
-            # Handle unapprove commands
-            elif command in repo_config.unapprove_commands:
-                success = await self._dismiss_approvals(
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
-                    f"Unapproved by @{commenter} via chatops",
-                    "chatops",
-                )
-
-                chatops_commands_total.labels(
-                    command="unapprove",
-                    status="success" if success else "failure",
-                ).inc()
-
-                add_span_attributes(
-                    span, {"chatops.result": "unapproved" if success else "unapprove_failed"}
-                )
-                set_span_ok(span)
-
-                return _dismissal_result(success)
-
-            chatops_commands_total.labels(command="unknown", status="ignored").inc()
-            add_span_attributes(span, {"chatops.result": "unknown_command"})
-            set_span_ok(span)
-            return {"status": "ignored", "message": f"Unknown command: {command}"}
-
-    def _format_help_message(self, repo_config: RepoConfig, owner_login: str) -> str:
-        """Format a help message for the effective repository configuration.
-
-        Args:
-            repo_config: Repository configuration
-            owner_login: Repository owner, shown for teams that don't name one
-
-        Returns:
-            Markdown help text.
-        """
-        lines = ["## Stampbot Help", ""]
-
-        lines.extend(
-            [
-                "### ChatOps Commands",
-                "",
-                "Put the command alone on the first line of a new comment.",
-                "",
-                (
-                    f"Approve and unapprove commands require "
-                    f"**{repo_config.chatops_required_permission}** permission or higher."
-                ),
-                "",
-            ]
-        )
-
-        if repo_config.allowed_approvers:
-            lines.extend(
-                [
-                    "Approve and unapprove also require a match in `allowed_approvers`.",
-                    "",
-                ]
-            )
-
-        approve_commands = ", ".join(
-            f"`@stampbot {command}`" for command in repo_config.approve_commands
-        )
-        unapprove_commands = ", ".join(
-            f"`@stampbot {command}`" for command in repo_config.unapprove_commands
-        )
-        lines.extend(
-            [
-                f"- **Approve**: {approve_commands}",
-                f"- **Unapprove**: {unapprove_commands}",
-                "- **Help**: `@stampbot help`",
-                "",
-                "### Label-Based Auto-Approval",
-                "",
-            ]
-        )
-
-        if repo_config.auto_approve_on_label:
-            approval_labels = ", ".join(f"`{label}`" for label in repo_config.approval_labels)
-            lines.append(f"Adding any of these labels can trigger approval: {approval_labels}")
-            if repo_config.allowed_approvers:
-                lines.append(
-                    "An allowed approver must apply the label for each new approval. "
-                    "Pushing or reopening alone won't renew it."
-                )
-        else:
-            lines.append("Label-based auto-approval is disabled in this repository.")
-
-        filters = []
-        if repo_config.required_labels:
-            filters.append(
-                "required labels: "
-                + ", ".join(f"`{label}`" for label in repo_config.required_labels)
-            )
-        if repo_config.required_title_patterns:
-            filters.append(
-                "required title patterns: "
-                + ", ".join(f"`{pattern}`" for pattern in repo_config.required_title_patterns)
-            )
-        authors = repo_config.allowed_authors
-        if authors:
-            if repo_config.author_filter_from_defaults and authors.teams:
-                # Don't publish the operator's default team names.
-                entries = [f"`@{login}`" for login in authors.logins]
-                count = len(authors.teams)
-                entries.append(
-                    f"members of {count} team{'s' if count > 1 else ''} "
-                    f"set in {SERVICE_DEFAULTS_SOURCE}"
-                )
-            else:
-                entries = [f"`{entry}`" for entry in authors.describe(owner_login)]
-            filters.append("allowed pull request authors: " + ", ".join(entries))
-
-        if filters:
-            lines.extend(["", "Additional approval filters apply:"])
-            lines.extend(f"- {filter_text}" for filter_text in filters)
-
-        return "\n".join(lines)
-
-    async def _post_help(
+    async def _run_command(
         self,
-        installation_id: int,
-        repo_full_name: str,
-        issue_number: int,
+        context: EventContext,
+        request: ChatOpsRequest,
         repo_config: RepoConfig,
-    ) -> bool:
-        """Post contextual help to an issue or pull request.
+    ) -> Outcome:
+        """Run one ChatOps command if the commenter may use it.
 
         Args:
-            installation_id: GitHub App installation ID
-            repo_full_name: Repository full name
-            issue_number: Issue or pull request number
-            repo_config: Repository configuration
+            context: Pull request the comment is on
+            request: Command and commenter
+            repo_config: Repository policy
 
         Returns:
-            True if successful.
+            How the event ended
         """
-        return await run_in_threadpool(
-            github_client.create_issue_comment,
-            installation_id,
-            repo_full_name,
-            issue_number,
-            self._format_help_message(repo_config, repo_full_name.split("/")[0]),
+        if request.command == "help":
+            return await self._run_help(context, repo_config)
+
+        approves = request.command in repo_config.approve_commands
+        if not approves and request.command not in repo_config.unapprove_commands:
+            chatops_commands_total.labels(command="unknown", status="ignored").inc()
+            return Outcome(
+                "ignored",
+                f"Unknown command: {request.command}",
+                {"chatops.result": "unknown_command"},
+            )
+
+        denial = await self._command_denial(context, request.commenter, repo_config)
+        if denial:
+            reason, message = denial
+            chatops_commands_total.labels(command=request.command, status="forbidden").inc()
+            return Outcome(
+                "ignored",
+                message,
+                {
+                    "chatops.result": reason,
+                    "chatops.required_permission": repo_config.chatops_required_permission,
+                },
+            )
+        if approves:
+            return await self._run_approve(context, request.commenter)
+        return await self._run_unapprove(context, request.commenter)
+
+    @staticmethod
+    async def _command_denial(
+        context: EventContext, commenter: str, repo_config: RepoConfig
+    ) -> tuple[str, str] | None:
+        """Decide whether a commenter may approve or unapprove.
+
+        Args:
+            context: Pull request the comment is on
+            commenter: Verified login of the commenter
+            repo_config: Repository policy
+
+        Returns:
+            None when allowed, else the reason for the trace and the message.
+        """
+        has_permission = await run_in_threadpool(
+            github_client.user_has_permission,
+            context.installation_id,
+            context.repo_full_name,
+            commenter,
+            repo_config.chatops_required_permission,
+        )
+        if not has_permission:
+            return "forbidden", "Insufficient permissions for ChatOps commands"
+        if not await is_allowed_approver(repo_config.allowed_approvers, commenter, context):
+            return "approver_not_allowed", "Commenter is not an allowed approver"
+        return None
+
+    async def _run_help(self, context: EventContext, repo_config: RepoConfig) -> Outcome:
+        """Post help that describes the repository's effective policy.
+
+        Args:
+            context: Pull request the comment is on
+            repo_config: Repository policy
+
+        Returns:
+            How the event ended
+        """
+        body = format_help_message(repo_config, context.repo_full_name.split("/")[0])
+        success = await run_in_threadpool(github_client.create_issue_comment, *context.target, body)
+        _count_command("help", success)
+        return Outcome(
+            "success" if success else "error",
+            "Help message posted" if success else "Failed to post help message",
+            {"chatops.result": "help_posted" if success else "help_failed"},
+        )
+
+    async def _run_approve(self, context: EventContext, commenter: str) -> Outcome:
+        """Approve the current head of the pull request.
+
+        Args:
+            context: Pull request the comment is on
+            commenter: Verified login of the commenter
+
+        Returns:
+            How the event ended
+        """
+        head_sha = await run_in_threadpool(github_client.get_pr_head_sha, *context.target)
+        success = await self._approve_pr(
+            context, f"Approved by @{commenter} via chatops", "chatops", head_sha=head_sha
+        )
+        _count_command("approve", success)
+        return Outcome(
+            "success" if success else "error",
+            "PR approved" if success else "Failed to approve PR",
+            {"chatops.result": "approved" if success else "approval_failed"},
+        )
+
+    async def _run_unapprove(self, context: EventContext, commenter: str) -> Outcome:
+        """Dismiss every active Stampbot approval on the pull request.
+
+        Args:
+            context: Pull request the comment is on
+            commenter: Verified login of the commenter
+
+        Returns:
+            How the event ended
+        """
+        success = await self._dismiss_approvals(
+            context, f"Unapproved by @{commenter} via chatops", "chatops"
+        )
+        _count_command("unapprove", success)
+        return _dismissal(
+            {"chatops.result": "unapproved" if success else "unapprove_failed"}, success
         )
 
     async def _approve_pr(
         self,
-        installation_id: int,
-        repo_full_name: str,
-        pr_number: int,
+        context: EventContext,
         comment: str,
         trigger_type: str,
         *,
@@ -990,9 +720,7 @@ class WebhookHandler:
         event never arrives.
 
         Args:
-            installation_id: GitHub App installation ID
-            repo_full_name: Repository full name
-            pr_number: PR number
+            context: Pull request to approve
             comment: Approval comment
             trigger_type: What triggered the approval (label, chatops)
             head_sha: Evaluated PR head SHA, required to submit an approval
@@ -1004,106 +732,98 @@ class WebhookHandler:
         with create_span(
             "webhook.approve_pr",
             {
-                "github.repo": repo_full_name,
-                "github.pr_number": pr_number,
+                "github.repo": context.repo_full_name,
+                "github.pr_number": context.pr_number,
                 "approval.trigger_type": trigger_type,
             },
         ) as span:
             if not head_sha:
-                logger.warning("Missing head SHA for PR #%d in %s", pr_number, repo_full_name)
+                logger.warning(
+                    "Missing head SHA for PR #%d in %s", context.pr_number, context.repo_full_name
+                )
                 pr_approvals_total.labels(trigger_type=trigger_type, status="failure").inc()
                 errors_total.labels(error_type="approval_failed").inc()
                 add_span_attributes(span, {"approval.result": "missing_head"})
                 set_span_error(span, ValueError("Missing pull request head SHA"))
                 return False
 
-            if not skip_existing_check:
-                reviews = await run_in_threadpool(
-                    github_client.find_bot_approval_reviews,
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
-                )
-                if reviews is None:
-                    # Unknown state. A duplicate is recoverable; a missed
-                    # approval is not, so approve and let the cleanup sort it out.
-                    logger.warning(
-                        "Could not read reviews for PR #%d in %s; approving without a check",
-                        pr_number,
-                        repo_full_name,
-                        extra={"repo": repo_full_name, "pr_number": pr_number},
-                    )
-                    reviews = []
-                existing_approvals = self._active_approvals_for_head(reviews, head_sha)
-                if existing_approvals:
-                    logger.info(
-                        "PR #%d in %s already has active approval for current head, skipping",
-                        pr_number,
-                        repo_full_name,
-                        extra={
-                            "repo": repo_full_name,
-                            "pr_number": pr_number,
-                            "existing_review_ids": existing_approvals,
-                        },
-                    )
-                    add_span_attributes(
-                        span,
-                        {
-                            "approval.result": "already_approved",
-                            "approval.existing_reviews": len(existing_approvals),
-                        },
-                    )
-                    set_span_ok(span)
-                    return True
+            if not skip_existing_check and await self._already_approved(span, context, head_sha):
+                return True
 
             start_time = time.time()
-
             success = await run_in_threadpool(
-                github_client.approve_pr,
-                installation_id,
-                repo_full_name,
-                pr_number,
-                comment,
-                head_sha=head_sha,
+                github_client.approve_pr, *context.target, comment, head_sha=head_sha
             )
-
-            duration = time.time() - start_time
-            pr_approval_duration_seconds.observe(duration)
+            pr_approval_duration_seconds.observe(time.time() - start_time)
 
             status = "success" if success else "failure"
-            pr_approvals_total.labels(
-                trigger_type=trigger_type,
-                status=status,
-            ).inc()
-
-            if not success:
-                errors_total.labels(error_type="approval_failed").inc()
-            else:
+            pr_approvals_total.labels(trigger_type=trigger_type, status=status).inc()
+            if success:
                 # Another replica may have approved the same head in the same
                 # second. Keep the newest approval: GitHub counts only a
                 # reviewer's latest review, so dismissing it would leave the
                 # pull request unapproved. The outcome of this cleanup never
                 # changes the result of the approval that was posted.
                 await self._dismiss_approvals(
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
+                    context,
                     "Duplicate Stampbot approval",
                     "duplicate",
                     head_sha=head_sha,
                     keep_newest=True,
                 )
+            else:
+                errors_total.labels(error_type="approval_failed").inc()
 
             add_span_attributes(span, {"approval.result": status})
             set_span_ok(span)
-
             return success
+
+    async def _already_approved(
+        self, span: Span | None, context: EventContext, head_sha: str
+    ) -> bool:
+        """Check for an active approval of the head, recording it on the span.
+
+        Args:
+            span: Active ``webhook.approve_pr`` span (None if tracing disabled)
+            context: Pull request to check
+            head_sha: Evaluated PR head SHA
+
+        Returns:
+            True when Stampbot doesn't need to approve again.
+        """
+        reviews = await run_in_threadpool(github_client.find_bot_approval_reviews, *context.target)
+        if reviews is None:
+            # Unknown state. A duplicate is recoverable; a missed approval is
+            # not, so approve and let the cleanup sort it out.
+            logger.warning(
+                "Could not read reviews for PR #%d in %s; approving without a check",
+                context.pr_number,
+                context.repo_full_name,
+                extra=context.log_fields,
+            )
+            return False
+        existing_approvals = self._active_approvals_for_head(reviews, head_sha)
+        if not existing_approvals:
+            return False
+        logger.info(
+            "PR #%d in %s already has active approval for current head, skipping",
+            context.pr_number,
+            context.repo_full_name,
+            extra={**context.log_fields, "existing_review_ids": existing_approvals},
+        )
+        add_span_attributes(
+            span,
+            {
+                "approval.result": "already_approved",
+                "approval.existing_reviews": len(existing_approvals),
+            },
+        )
+        set_span_ok(span)
+        return True
 
     async def _dismiss_approvals(
         self,
-        installation_id: int,
-        repo_full_name: str,
-        pr_number: int,
+        context: EventContext,
         message: str,
         trigger_type: str,
         *,
@@ -1113,9 +833,7 @@ class WebhookHandler:
         """Dismiss active Stampbot approvals on a PR.
 
         Args:
-            installation_id: GitHub App installation ID
-            repo_full_name: Repository full name
-            pr_number: PR number
+            context: Pull request whose approvals to dismiss
             message: Dismissal message
             trigger_type: What triggered the dismissal (label_removed, chatops, duplicate)
             head_sha: Only approvals covering this head are dismissed. None means every
@@ -1129,88 +847,75 @@ class WebhookHandler:
         with create_span(
             "webhook.dismiss_approvals",
             {
-                "github.repo": repo_full_name,
-                "github.pr_number": pr_number,
+                "github.repo": context.repo_full_name,
+                "github.pr_number": context.pr_number,
                 "dismissal.trigger_type": trigger_type,
             },
         ) as span:
             start_time = time.time()
-
             try:
-                reviews = await run_in_threadpool(
-                    github_client.find_bot_approval_reviews,
-                    installation_id,
-                    repo_full_name,
-                    pr_number,
-                )
-                if reviews is None:
-                    # Nothing can be dismissed without the list, and the
-                    # failure has to reach the metric operators watch.
-                    raise RuntimeError("Stampbot reviews could not be listed")
-                if keep_newest:
-                    # Duplicate cleanup only touches approvals proven to be of
-                    # this head, and leaves the newest of them in place.
-                    review_ids = self._active_approvals_for_head(
-                        reviews, head_sha, proven_only=True
-                    )[:-1]
-                else:
-                    review_ids = self._active_approvals_for_head(reviews, head_sha)
-
+                review_ids = await self._approvals_to_dismiss(context, head_sha, keep_newest)
                 add_span_attributes(span, {"dismissal.reviews_found": len(review_ids)})
-
-                if not review_ids:
-                    logger.debug(
-                        "No Stampbot approvals to dismiss on PR #%d",
-                        pr_number,
-                        extra={"repo": repo_full_name, "pr_number": pr_number},
-                    )
-                    pr_dismissal_duration_seconds.observe(time.time() - start_time)
-                    add_span_attributes(span, {"dismissal.result": "no_reviews"})
-                    set_span_ok(span)
-                    return True
-
-                # Dismiss each review
                 success = True
                 for review_id in review_ids:
-                    result = await run_in_threadpool(
-                        github_client.dismiss_approval,
-                        installation_id,
-                        repo_full_name,
-                        pr_number,
-                        review_id,
-                        message,
+                    dismissed = await run_in_threadpool(
+                        github_client.dismiss_approval, *context.target, review_id, message
                     )
-                    success = success and result
-
-                duration = time.time() - start_time
-                pr_dismissal_duration_seconds.observe(duration)
-
-                status = "success" if success else "failure"
-                pr_dismissals_total.labels(trigger_type=trigger_type, status=status).inc()
-
-                add_span_attributes(span, {"dismissal.result": status})
-                set_span_ok(span)
-
-                return success
-
+                    success = success and dismissed
             except Exception as e:
-                duration = time.time() - start_time
-                pr_dismissal_duration_seconds.observe(duration)
                 pr_dismissals_total.labels(trigger_type=trigger_type, status="failure").inc()
-
+                error = _sanitize_error(e)
                 logger.error(
                     "Error dismissing approvals: %s",
-                    _sanitize_error(e),
-                    extra={
-                        "repo": repo_full_name,
-                        "pr_number": pr_number,
-                        "error": _sanitize_error(e),
-                    },
+                    error,
+                    extra={**context.log_fields, "error": error},
                 )
                 errors_total.labels(error_type="dismiss_failed").inc()
-
                 set_span_error(span, e)
                 return False
+            finally:
+                pr_dismissal_duration_seconds.observe(time.time() - start_time)
+
+            if review_ids:
+                status = "success" if success else "failure"
+                pr_dismissals_total.labels(trigger_type=trigger_type, status=status).inc()
+            else:
+                status = "no_reviews"
+                logger.debug(
+                    "No Stampbot approvals to dismiss on PR #%d",
+                    context.pr_number,
+                    extra=context.log_fields,
+                )
+            add_span_attributes(span, {"dismissal.result": status})
+            set_span_ok(span)
+            return success
+
+    async def _approvals_to_dismiss(
+        self, context: EventContext, head_sha: str | None, keep_newest: bool
+    ) -> list[int]:
+        """List the active approvals that a dismissal covers.
+
+        Args:
+            context: Pull request whose approvals to list
+            head_sha: Head the approvals must cover, or None for every approval
+            keep_newest: Leave out the newest approval, for duplicate cleanup
+
+        Returns:
+            Review IDs, oldest first.
+
+        Raises:
+            RuntimeError: If GitHub can't list the reviews.
+        """
+        reviews = await run_in_threadpool(github_client.find_bot_approval_reviews, *context.target)
+        if reviews is None:
+            # Nothing can be dismissed without the list, and the failure has to
+            # reach the metric operators watch.
+            raise RuntimeError("Stampbot reviews could not be listed")
+        if keep_newest:
+            # Duplicate cleanup only touches approvals proven to be of this
+            # head, and leaves the newest of them in place.
+            return self._active_approvals_for_head(reviews, head_sha, proven_only=True)[:-1]
+        return self._active_approvals_for_head(reviews, head_sha)
 
 
 # Global handler instance

@@ -2280,7 +2280,7 @@ class TestRepositoryIsMissing:
 
     def test_repository_is_missing_on_404(self):
         """Test a 404 from the repository request confirms the repository is absent."""
-        from stampbot.github_client import _repository_is_missing
+        from stampbot.github_contents import _repository_is_missing
 
         repo = Mock()
         repo.complete.side_effect = GithubException(404, {"message": "Not Found"}, None)
@@ -2297,7 +2297,7 @@ class TestRepositoryIsMissing:
     )
     def test_repository_is_missing_is_false_unless_github_says_404(self, outcome):
         """Test success and every other failure keep the fail-closed path."""
-        from stampbot.github_client import _repository_is_missing
+        from stampbot.github_contents import _repository_is_missing
 
         repo = Mock()
         if outcome is not None:

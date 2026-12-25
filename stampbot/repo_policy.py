@@ -24,6 +24,7 @@ from stampbot.telemetry import add_span_attributes, create_span, set_span_error,
 
 if TYPE_CHECKING:
     from stampbot.principals import PrincipalSet
+    from stampbot.review_requests import EventContext
 
 
 logger = get_logger(__name__)
@@ -36,20 +37,14 @@ PolicyKey = tuple[int, str, str]
 
 
 async def is_allowed_approver(
-    actors: PrincipalSet,
-    login: str | None,
-    installation_id: int,
-    owner_login: str | None,
-    owner_type: str | None,
+    actors: PrincipalSet, login: str | None, context: EventContext
 ) -> bool:
     """Check the actor requesting the review against the effective policy.
 
     Args:
         actors: Effective allowed_approvers list.
         login: Verified event sender, or None for an incomplete identity.
-        installation_id: GitHub App installation receiving the event.
-        owner_login: Repository owner.
-        owner_type: GitHub account type of the owner.
+        context: Pull request the actor wants reviewed.
 
     Returns:
         True for an unrestricted policy, a listed login or a verified member.
@@ -60,12 +55,12 @@ async def is_allowed_approver(
         return False
     if actors.has_login(login):
         return True
-    if not actors.teams or owner_type != "Organization" or not owner_login:
+    if not actors.teams or context.owner_type != "Organization" or not context.owner_login:
         return False
     lookup = await run_in_threadpool(
         github_client.check_team_membership,
-        installation_id,
-        owner_login,
+        context.installation_id,
+        context.owner_login,
         login,
         actors.team_slugs(),
     )
@@ -95,73 +90,51 @@ class RepoPolicyResolver:
             TTLCache(maxsize=POLICY_CACHE_SIZE, ttl=cache_seconds) if cache_seconds > 0 else None
         )
 
-    async def get(
-        self,
-        installation_id: int,
-        repo_full_name: str,
-        default_branch: str,
-        owner_login: str | None,
-        owner_type: str | None,
-    ) -> RepoConfig:
+    async def get(self, context: EventContext) -> RepoConfig:
         """Return the effective policy for a repository.
 
         Args:
-            installation_id: GitHub App installation ID
-            repo_full_name: Repository full name
-            default_branch: Repository default branch
-            owner_login: Repository owner login
-            owner_type: Repository owner type (Organization/User)
+            context: Event whose repository needs a policy.
 
         Returns:
             RepoConfig instance. ``config_error`` is set when automation must stop.
         """
-        key: PolicyKey = (installation_id, repo_full_name, default_branch)
+        key: PolicyKey = (context.installation_id, context.repo_full_name, context.default_branch)
         if self._cache is not None:
             cached = self._cache.get(key)
             if cached is not None:
                 repo_config_loads_total.labels(status="cached").inc()
                 return cached
 
-        repo_config = await self._load(
-            installation_id, repo_full_name, default_branch, owner_login, owner_type
-        )
+        repo_config = await self._load(context)
 
         if self._cache is not None and repo_config.config_error is None:
             self._cache[key] = repo_config
 
         return repo_config
 
-    async def _load(
-        self,
-        installation_id: int,
-        repo_full_name: str,
-        default_branch: str,
-        owner_login: str | None,
-        owner_type: str | None,
-    ) -> RepoConfig:
+    async def _load(self, context: EventContext) -> RepoConfig:
         """Read policy from GitHub without consulting the cache.
 
         Args:
-            installation_id: GitHub App installation ID
-            repo_full_name: Repository full name
-            default_branch: Repository default branch
-            owner_login: Repository owner login
-            owner_type: Repository owner type (Organization/User)
+            context: Event whose repository needs a policy.
 
         Returns:
             RepoConfig instance (default if file not found)
         """
+        repo_full_name = context.repo_full_name
+        owner_login, owner_type = context.owner_login, context.owner_type
         with create_span(
             "webhook.get_repo_config",
-            {"github.repo": repo_full_name, "github.ref": default_branch or "default"},
+            {"github.repo": repo_full_name, "github.ref": context.default_branch},
         ) as span:
             try:
                 content = await run_in_threadpool(
                     github_client.get_repo_file,
-                    installation_id,
+                    context.installation_id,
                     repo_full_name,
                     POLICY_FILE,
-                    default_branch,
+                    context.default_branch,
                 )
 
                 if content:
@@ -183,7 +156,7 @@ class RepoPolicyResolver:
                     org_repo_full_name = f"{owner_login}/.github"
                     org_content = await run_in_threadpool(
                         github_client.get_repo_file,
-                        installation_id,
+                        context.installation_id,
                         org_repo_full_name,
                         POLICY_FILE,
                         None,
@@ -201,43 +174,7 @@ class RepoPolicyResolver:
                             owner_type=owner_type,
                         )
 
-                repo_config = RepoConfig.default_or_config_error()
-                if not repo_config.config_error:
-                    try:
-                        repo_config.check_team_owner(owner_login, owner_type)
-                    except ValueError as e:
-                        repo_config = RepoConfig.fail_closed(str(e), detail=_detail(e))
-                if repo_config.config_error:
-                    error = ValueError(repo_config.config_error)
-                    repo_config_loads_total.labels(status="error").inc()
-                    logger.warning(
-                        "Invalid service default configuration for %s: %s",
-                        repo_full_name,
-                        repo_config.config_error_detail,
-                        extra={"repo": repo_full_name, "error": repo_config.config_error_detail},
-                    )
-                    add_span_attributes(
-                        span,
-                        {
-                            "config.result": "error",
-                            "config.error": repo_config.config_error_detail,
-                            "config.source_repo": "service_defaults",
-                        },
-                    )
-                    set_span_error(span, error)
-                    return repo_config
-
-                repo_config_loads_total.labels(status="default").inc()
-                _warn_about_author_filter(repo_config, owner_type)
-                logger.info(
-                    "No stampbot.toml found in %s%s, using defaults",
-                    repo_full_name,
-                    f" or {org_repo_full_name}" if org_repo_full_name else "",
-                    extra={"repo": repo_full_name, "org_repo": org_repo_full_name},
-                )
-                add_span_attributes(span, {"config.result": "default"})
-                set_span_ok(span)
-                return repo_config
+                return self._service_defaults(span, context, org_repo_full_name)
 
             except Exception as e:
                 repo_config_loads_total.labels(status="error").inc()
@@ -252,6 +189,58 @@ class RepoPolicyResolver:
                 return RepoConfig.fail_closed(
                     "Unable to load Stampbot configuration; automation is disabled"
                 )
+
+    @staticmethod
+    def _service_defaults(
+        span: Span | None, context: EventContext, org_repo_full_name: str | None
+    ) -> RepoConfig:
+        """Return the service-wide defaults for a repository without a policy file.
+
+        Args:
+            span: Active tracing span (None if tracing disabled)
+            context: Event whose repository needs a policy.
+            org_repo_full_name: Fallback repository that was checked, if any.
+
+        Returns:
+            RepoConfig instance (fail-closed with config_error on invalid defaults)
+        """
+        repo_full_name = context.repo_full_name
+        repo_config = RepoConfig.default_or_config_error()
+        if not repo_config.config_error:
+            try:
+                repo_config.check_team_owner(context.owner_login, context.owner_type)
+            except ValueError as e:
+                repo_config = RepoConfig.fail_closed(str(e), detail=_detail(e))
+        if repo_config.config_error:
+            repo_config_loads_total.labels(status="error").inc()
+            logger.warning(
+                "Invalid service default configuration for %s: %s",
+                repo_full_name,
+                repo_config.config_error_detail,
+                extra={"repo": repo_full_name, "error": repo_config.config_error_detail},
+            )
+            add_span_attributes(
+                span,
+                {
+                    "config.result": "error",
+                    "config.error": repo_config.config_error_detail,
+                    "config.source_repo": "service_defaults",
+                },
+            )
+            set_span_error(span, ValueError(repo_config.config_error))
+            return repo_config
+
+        repo_config_loads_total.labels(status="default").inc()
+        _warn_about_author_filter(repo_config, context.owner_type)
+        logger.info(
+            "No stampbot.toml found in %s%s, using defaults",
+            repo_full_name,
+            f" or {org_repo_full_name}" if org_repo_full_name else "",
+            extra={"repo": repo_full_name, "org_repo": org_repo_full_name},
+        )
+        add_span_attributes(span, {"config.result": "default"})
+        set_span_ok(span)
+        return repo_config
 
     @staticmethod
     def _parse(

@@ -129,9 +129,13 @@ fails closed.
 | `stampbot/http_protocol.py` | Closing the connection after an upgrade offer |
 | `stampbot/main.py` | HTTP routes, body limits, setup gates, and request metrics |
 | `stampbot/webhook_handler.py` | Event routing, ChatOps and the review lifecycle |
-| `stampbot/review_requests.py` | Webhook sender identity and label event decisions |
+| `stampbot/review_requests.py` | Webhook context, sender identity and label event decisions |
+| `stampbot/chatops.py` | ChatOps comment parsing and the help text |
 | `stampbot/repo_policy.py` | Policy lookup, per-replica cache and approver membership checks |
 | `stampbot/github_client.py` | App authentication, installation clients, retries, and GitHub calls |
+| `stampbot/github_operation.py` | Timing and counting shared by the calls an installation makes |
+| `stampbot/github_contents.py` | Repository file reads, and what a `404` on one means |
+| `stampbot/redaction.py` | The GitHub token pattern and its removal from text |
 | `stampbot/installation_auth.py` | Installation credentials: one token exchange at a time per installation, traced and counted |
 | `stampbot/config.py` | Service settings, repository defaults, TOML parsing, and policy validation |
 | `stampbot/manifest.py` | Trusted setup URLs and GitHub App manifest creation |

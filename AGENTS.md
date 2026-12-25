@@ -79,8 +79,15 @@ GitHub Webhook -> POST /webhook -> WebhookHandler.handle_event()
 - `main.py` - FastAPI app, webhook, health, readiness, and setup endpoints
 - `http_protocol.py` - Uvicorn protocol subclass that closes the connection after an upgrade offer
 - `webhook_handler.py` - Event routing, label/chatops processing
+- `review_requests.py` - Typed webhook context and the label decisions made from it
+- `chatops.py` - ChatOps comment parsing and the help text
 - `repo_policy.py` - Repository policy lookup (stampbot.toml, org fallback, defaults) with a short cache
 - `github_client.py` - GitHub API with app authentication (JWT)
+- `github_operation.py` - Timing and counting for one GitHub operation. Add new
+  operations through `GitHubAppClient._operation` so they get a span, metrics, and
+  redacted failure logs
+- `github_contents.py` - Repository file reads that tell a missing file from a failed read
+- `redaction.py` - GitHub token pattern and the function that removes it from text
 - `installation_auth.py` - Installation credentials with a per-installation exchange lock, span, and metrics
 - `config.py` - Dynaconf-based configuration (env vars, settings.toml, per-repo stampbot.toml)
 - `manifest.py` - GitHub App manifest creation for easy setup
