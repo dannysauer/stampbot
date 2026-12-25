@@ -141,6 +141,8 @@ Spans can contain repository, user, pull request, and installation context.
 - Do not mount a service-account token unless a container needs the Kubernetes
   API.
 - Keep the root filesystem read-only and bound writable temporary storage.
+- Keep application code and dependencies owned by root in the image, so the app's
+  user can't change them even where the root filesystem is writable.
 - Drop Linux capabilities and block privilege escalation.
 - Run as a non-root user with a runtime-default seccomp profile.
 - Avoid blanket namespace and pod selectors in enabled NetworkPolicy rules.

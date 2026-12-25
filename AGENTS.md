@@ -30,6 +30,7 @@ make dev            # Run with hot-reload (uvicorn --reload)
 make lint           # Run ruff + mypy
 make format         # Format with ruff format + ruff --fix
 make test           # Run pytest with coverage
+make test-vex-triage  # Type-check and test tools/vex-triage (needs uv)
 
 # Run single test (note: uses venv explicitly)
 .venv/bin/pytest tests/test_webhook_handler.py::test_function_name -v
@@ -312,6 +313,11 @@ any other Trivy ignore entry.
 VEX statements ship with the release image, so downstream users see why the
 finding doesn't apply. Follow [docs/vex.md](docs/vex.md). Fix the dependency or
 base image instead when you can't show the vulnerable code is unreachable.
+
+The scheduled scan drafts statements with `tools/vex-triage`, a separate uv
+project with its own lockfile and tests. It describes Stampbot to the model in
+`src/vex_triage/assessor.py`. Update that description when the app parses a new
+kind of input, runs another program, or connects to another service.
 
 ### Adding Dependencies
 

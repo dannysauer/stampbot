@@ -6,19 +6,18 @@ FROM python:3.14@sha256:b9767f56a1cc620aa72d38cc3557d26412e38a4597c92953476136b7
 WORKDIR /app
 
 # Copy dependency files for layer caching
-COPY constraints.txt requirements.txt ./
+COPY requirements.txt ./
 
 # Build into a virtual environment so the runtime stage copies exactly one
 # directory holding exactly the declared dependencies, and never the builder's
-# system site-packages. Pin the venv's pip to constraints.txt first, install the
-# hash-locked requirements with it, then remove pip, setuptools and
-# wheel from the venv through their own RECORD files. Nothing installs packages
-# at runtime, and shipping the installers only adds scanner findings for code
-# that never runs.
+# system site-packages. The venv's pip is the one the base image bundles, so the
+# image digest above fixes its version and Renovate keeps it current. Install
+# the hash-locked requirements with it, then remove pip, setuptools and wheel
+# from the venv through their own RECORD files. Nothing installs packages at
+# runtime, and shipping the installers only adds scanner findings for code that
+# never runs.
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m venv /opt/venv && \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    /opt/venv/bin/pip install --no-cache-dir --require-hashes -r constraints.txt && \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements.txt && \
     /opt/venv/bin/pip uninstall --yes pip setuptools wheel
@@ -35,13 +34,12 @@ ENV STAMPBOT_VERSION=${STAMPBOT_VERSION}
 # Apply current Debian security updates, then create the non-root user. This is
 # what clears fixable base-image CVEs, so it must not become cache-stable: the
 # per-commit STAMPBOT_VERSION above invalidates this layer on every build. Keep
-# that ARG/ENV pair above this RUN.
+# that ARG/ENV pair above this RUN. The user gets no home directory because
+# nothing uses one.
 RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/* && \
-    useradd -m -u 1000 stampbot && \
-    mkdir -p /app && \
-    chown -R stampbot:stampbot /app
+    useradd --no-create-home --home-dir /nonexistent --uid 1000 stampbot
 
 WORKDIR /app
 
@@ -73,9 +71,14 @@ left = [m for m in ('pip', 'setuptools', 'pkg_resources') if u.find_spec(m)]; \
 sys.exit(sys.executable + ' still imports: ' + repr(left)) if left else None" || exit 1; \
     done
 
-# Copy application code
-COPY --chown=stampbot:stampbot stampbot/ ./stampbot/
-COPY --chown=stampbot:stampbot pyproject.toml settings.toml ./
+# Copy application code. It stays owned by root: /app comes first on sys.path,
+# so a process that could write there could replace the code it runs. Compile it
+# now because the interpreter can't save bytecode at startup. The chmod covers a
+# checkout that only its owner can read. The Image Contents CI job fails if the
+# user below can write to /app or /opt/venv.
+COPY stampbot/ ./stampbot/
+COPY pyproject.toml settings.toml ./
+RUN chmod -R a+rX . && python -m compileall -q stampbot
 
 # Switch to non-root user
 USER stampbot

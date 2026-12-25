@@ -65,7 +65,11 @@ def test_pr_checks_use_one_local_archive() -> None:
             for step in JOBS[job]["steps"]
         )
     checks = [s for s in JOBS["image-contents"]["steps"] if "docker run" in s.get("run", "")]
-    assert len(checks) == 3
+    assert len(checks) == 4
+    # A read-only root filesystem would hide files the app user can change.
+    [permissions] = [c for c in checks if "check_image_permissions.py" in c["run"]]
+    assert "--read-only" not in permissions["run"]
+    assert permissions["run"].split()[-2:] == ["/app", "/opt/venv"]
     assert "sqlite3 dpkg-source" in checks[-1]["run"]
     assert "locale -a" in checks[-1]["run"]
     for check in checks:

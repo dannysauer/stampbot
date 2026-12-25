@@ -44,14 +44,43 @@ Download the `medium-findings` artifact within 14 days to see package names,
 installed versions and available fixes. These findings need manual review.
 They do not trigger automatic issues, VEX changes or a failed PR check.
 
-The scheduled scan asks a GitHub Models language model whether each new
-high or critical finding affects Stampbot. The model writes the justification and impact
-statement from a fixed description of the app, without reading Stampbot's
-code. Findings it judges unaffected go into a
-`chore(security): update VEX statements from scheduled scan` pull request, and
-findings it judges affected become `Security: CVE-… affects stampbot` issues.
-Check each statement in that pull request against the steps above before
-merging it.
+## Review what the scheduled scan proposes
+
+The scheduled scan asks Claude whether each new high or critical finding affects
+Stampbot. Claude sees the finding and a fixed description of the app, not
+Stampbot's code, so treat its answer as a draft. There are three results:
+
+- A finding it judges unaffected goes into the
+  `chore(security): update VEX statements from scheduled scan` pull request.
+- A finding it judges affected becomes a `Security: CVE-… affects stampbot`
+  issue.
+- A finding it can't settle becomes a `Security: Manual review needed for CVE-…`
+  issue. A failed API call does too, and the issue says what went wrong.
+
+Check each statement in the pull request against the steps above before merging
+it. You can edit a statement on the pull request's branch, because later scans
+keep your edits to what the scan proposed. If an edit leaves the file invalid,
+the scan fails until you fix it.
+
+To reject a statement, delete it from the branch and open an issue with the
+`security` label and the vulnerability ID in its title. Without that issue, the
+next scan assesses the finding again.
+
+The scan leaves a finding alone while the pull request or an open `security`
+issue covers it. If the pull request conflicts with `main`, copy any edits you
+want to keep, then close it. The next scan assesses those findings again and
+opens a new one.
+
+The description Claude works from is in
+[`assessor.py`](../tools/vex-triage/src/vex_triage/assessor.py). Update it when
+Stampbot starts parsing a new kind of input, running another program, or
+connecting to another service.
+
+### Give the scan an API key
+
+Add a repository secret named `ANTHROPIC_API_KEY` that holds a Claude API key.
+Create the key in its own workspace and set a spend limit there. Without the
+secret, every new high or critical finding becomes a manual review issue.
 
 ## Add a statement
 
@@ -74,8 +103,8 @@ merging it.
    }
    ```
 
-   If a statement for the same vulnerability already exists, add the package to
-   its `products` list instead.
+   If a statement for the same vulnerability already exists and its reasoning
+   holds for this package, add the package to its `products` list instead.
 3. Choose the `justification` that matches your evidence:
 
    | Justification | Use when |
@@ -102,6 +131,14 @@ jq -e '.statements[] | select(.vulnerability.name == "CVE-2026-119373")' .openve
 
 The command prints the statement and exits with status 0. A non-zero status
 means the file didn't parse or the statement is missing.
+
+CI also checks the structure of every statement. With
+[uv](https://docs.astral.sh/uv/) installed, you can run the same check. It exits
+with status 0 and prints no problems when the document is valid:
+
+```bash
+uv run --locked --project tools/vex-triage vex-triage validate .openvex.json
+```
 
 Then push the change. The `Security Scan (PR)` check reruns Trivy with the
 updated document. It passes once every CRITICAL or HIGH finding is fixed or
