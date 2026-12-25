@@ -7,8 +7,12 @@ import re
 
 REDACTED = "[REDACTED]"
 
-# Installation tokens, classic personal access tokens, and fine-grained tokens.
-_TOKEN_PATTERN = re.compile(r"(ghs_[A-Za-z0-9]{36}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]+)")
+# GitHub's prefixed tokens. Installation tokens have been `ghs_APPID_JWT` since
+# 2026, about 520 characters with dots, dashes, and underscores, so the pattern
+# doesn't assume a length or a purely alphanumeric body. The minimum keeps a
+# bare prefix in prose readable.
+# https://github.blog/changelog/2026-10-02-stateless-github-app-installation-tokens-rolled-out/
+_TOKEN_PATTERN = re.compile(r"gh[oprsu]_[A-Za-z0-9_.-]{20,}|github_pat_[A-Za-z0-9_]+")
 
 
 def redact_tokens(text: str) -> str:

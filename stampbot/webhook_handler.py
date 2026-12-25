@@ -6,6 +6,7 @@
 import hashlib
 import hmac
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from opentelemetry.trace import Span
 
 from stampbot.chatops import ChatOpsRequest, format_help_message, parse_chatops_request
+from stampbot.comment_limiter import CommentKind, CommentLimiter
 from stampbot.config import (
     AUTHOR_NOT_ALLOWED,
     RepoConfig,
@@ -86,6 +88,7 @@ class WebhookHandler:
     def __init__(self) -> None:
         """Initialize webhook handler (lazy initialization)."""
         self._webhook_secret: bytes | None = None
+        self._comment_limiter = CommentLimiter()
         self._policy = RepoPolicyResolver(repo_config_cache_seconds())
 
     @property
@@ -238,6 +241,31 @@ class WebhookHandler:
                 await self._warn_missing_approval_labels(event)
             return result.close(span)
 
+    async def _post_limited(
+        self,
+        kind: CommentKind,
+        context: EventContext,
+        body: str,
+        post: Callable[[int, str, int, str], bool],
+    ) -> bool | None:
+        """Post a comment that people without access can cause, within its limits.
+
+        Args:
+            kind: What the comment is, for its budget and the metrics
+            context: Pull request the comment is for
+            body: Comment text
+            post: Client method that posts it
+
+        Returns:
+            Whether GitHub accepted the comment, or None when a limit stopped it
+        """
+        if not self._comment_limiter.claim(kind, context, body):
+            return None
+        posted = await run_in_threadpool(post, *context.target, body)
+        if not posted:
+            self._comment_limiter.forget(context, body)
+        return posted
+
     async def _report_config_error(
         self, context: EventContext, action: str, config_error: str
     ) -> Outcome:
@@ -263,7 +291,9 @@ class WebhookHandler:
             "Please fix the configuration to re-enable automation."
         )
         if action == "opened":
-            await run_in_threadpool(github_client.create_pr_review_comment, *context.target, body)
+            await self._post_limited(
+                "config_error", context, body, github_client.create_pr_review_comment
+            )
         return Outcome(
             "error",
             "Invalid repository configuration",
@@ -318,8 +348,8 @@ class WebhookHandler:
             event.action == "labeled" and event.event_label in event.repo_config.approval_labels
         )
         if requested:
-            await run_in_threadpool(
-                github_client.create_issue_comment, *event.target, problem.comment(source)
+            await self._post_limited(
+                "team_rule", event, problem.comment(source), github_client.create_issue_comment
             )
 
     async def _refresh_for_label(self, event: PullRequestEvent, label: str) -> Outcome:
@@ -653,7 +683,14 @@ class WebhookHandler:
             How the event ended
         """
         body = format_help_message(repo_config, context.repo_full_name.split("/")[0])
-        success = await run_in_threadpool(github_client.create_issue_comment, *context.target, body)
+        success = await self._post_limited(
+            "help", context, body, github_client.create_issue_comment
+        )
+        if success is None:
+            chatops_commands_total.labels(command="help", status="throttled").inc()
+            return Outcome(
+                "ignored", "Help comment limit reached", {"chatops.result": "help_throttled"}
+            )
         _count_command("help", success)
         return Outcome(
             "success" if success else "error",

@@ -77,10 +77,11 @@ GitHub Webhook -> POST /webhook -> WebhookHandler.handle_event()
 
 **Core modules in `stampbot/`:**
 - `main.py` - FastAPI app, webhook, health, readiness, and setup endpoints
-- `http_protocol.py` - Uvicorn protocol subclass that closes the connection after an upgrade offer
+- `http_protocol.py` - Uvicorn protocol subclass that limits what one connection may send
 - `webhook_handler.py` - Event routing, label/chatops processing
 - `review_requests.py` - Typed webhook context and the label decisions made from it
 - `chatops.py` - ChatOps comment parsing and the help text
+- `comment_limiter.py` - Limits on comments that people without access can cause
 - `repo_policy.py` - Repository policy lookup (stampbot.toml, org fallback, defaults) with a short cache
 - `github_client.py` - GitHub API with app authentication (JWT)
 - `github_operation.py` - Timing and counting for one GitHub operation. Add new
@@ -478,7 +479,10 @@ curl http://localhost:8000/ready    # readiness (503 only if unconfigured AND se
 
 - Monitor `stampbot_github_api_rate_limit_remaining` metric
 - Installation tokens are cached per installation and repository policy per
-  repository (`STAMPBOT_REPO_CONFIG_CACHE_SECONDS`); see `docs/reference.md`
+  repository, with the organization fallback per owner
+  (`STAMPBOT_REPO_CONFIG_CACHE_SECONDS`); see `docs/reference.md`
+- `comment_limiter.py` caps comments that anyone can trigger. Send a new comment
+  of that kind through it; never send a dismissal through it
 - Use conditional requests where possible
 
 ## CI/CD Pipeline

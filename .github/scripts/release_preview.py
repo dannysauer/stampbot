@@ -23,6 +23,7 @@ SURFACES = {
         "stampbot/webhook_handler.py",
         "stampbot/review_requests.py",
         "stampbot/chatops.py",
+        "stampbot/comment_limiter.py",
         "stampbot/github_client.py",
         "stampbot/github_contents.py",
         "stampbot/github_operation.py",

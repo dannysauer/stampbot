@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from github.GithubException import GithubException
 
@@ -31,47 +31,23 @@ def _get_repo_contents(
     return repo.get_contents(path, ref=ref)
 
 
-def _can_read_repo_root(repo: Repository, ref: str | None) -> bool:
-    """Confirm that a file 404 did not conceal a repository, auth, or ref failure."""
-    try:
-        root = _get_repo_contents(repo, "", ref)
-    except Exception:
-        return False
-    return isinstance(root, list)
+def _absence_is_confirmed(repo: Repository, ref: str | None, *, optional_repo: bool) -> bool:
+    """Return whether a contents 404 proves that there is no such file.
 
-
-def _repository_is_missing(repo: Repository) -> bool:
-    """Confirm that GitHub returns 404 for the repository itself.
-
-    Lazy repository objects never request ``GET /repos/{owner}/{repo}`` on their
-    own, so a contents 404 cannot distinguish a missing file from a missing or
-    inaccessible repository. This check settles that question with one request.
+    An optional fallback repository may itself be missing, and that is an
+    answer too: one repository request that succeeds or gives a 404 settles it.
+    A required repository may have the wrong ref or withhold its contents, so
+    only a readable root counts. The caller fails closed on anything else.
     """
     try:
-        repo.complete()
+        if optional_repo:
+            repo.complete()
+            return True
+        return isinstance(_get_repo_contents(repo, "", ref), list)
     except GithubException as e:
-        return e.status == 404
+        return optional_repo and e.status == 404
     except Exception:
         return False
-    return False
-
-
-NotFoundKind = Literal["repository", "file", "unconfirmed"]
-
-
-def _classify_not_found(repo: Repository, ref: str | None, *, optional_repo: bool) -> NotFoundKind:
-    """Decide what a contents 404 means.
-
-    An optional fallback repository may itself be missing, which one repository
-    request settles and which is the common case for organizations without a
-    ``.github`` repository. A readable repository root proves the file is
-    absent. Anything else stays unconfirmed and the caller fails closed.
-    """
-    if optional_repo and _repository_is_missing(repo):
-        return "repository"
-    if _can_read_repo_root(repo, ref):
-        return "file"
-    return "unconfirmed"
 
 
 def read_repo_file(
@@ -110,22 +86,11 @@ def read_repo_file(
         operation.stop_clock()
         if e.status != 404:
             raise
-        not_found = _classify_not_found(repo, ref, optional_repo=optional_repo)
-        if not_found == "unconfirmed":
+        if not _absence_is_confirmed(repo, ref, optional_repo=optional_repo):
             raise
-        if not_found == "repository":
-            logger.debug(
-                "Optional policy repository %s was not found",
-                repo_full_name,
-                extra=operation.log_fields,
-            )
-        else:
-            logger.debug(
-                "Policy file %s was not found in %s",
-                file_path,
-                repo_full_name,
-                extra=operation.log_fields,
-            )
+        logger.debug(
+            "%s was not found in %s", file_path, repo_full_name, extra=operation.log_fields
+        )
         return None
     # A list means the path is a directory, so there is no such file.
     return None if isinstance(content, list) else content.decoded_content.decode("utf-8")

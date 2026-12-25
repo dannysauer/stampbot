@@ -128,7 +128,21 @@ chatops_commands_total = Counter(
     [
         "command",
         "status",
-    ],  # command: approve, unapprove, unknown; status: success, failure, ignored
+    ],  # command: approve, unapprove, help, unknown;
+    # status: success, failure, forbidden, ignored, throttled
+)
+
+# =============================================================================
+# Comment Metrics
+# =============================================================================
+
+comments_suppressed_total = Counter(
+    "stampbot_comments_suppressed_total",
+    "Total pull request comments not posted because of a limit",
+    [
+        "comment",
+        "reason",
+    ],  # comment: help, config_error, team_rule; reason: repeat, budget
 )
 
 # =============================================================================

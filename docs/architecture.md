@@ -36,7 +36,10 @@ flowchart LR
 GitHub signs the raw request body with the App's webhook secret. The HTTP layer
 checks that signature before parsing JSON or routing the event. It also rejects
 bodies larger than 1 MiB, counting the bytes as they arrive so an oversize body
-is refused before it is all in memory.
+is refused before it is all in memory. Each body has 10 seconds to arrive, and
+all the bodies being read may hold 128 MiB together, so clients that stall can't
+fill a replica's memory with them. Stampbot doesn't limit how many connections
+are open. Do that at the ingress.
 
 A valid request moves to `WebhookHandler`. The handler loads policy for the
 target repository and decides whether the event calls for approval, dismissal,
@@ -103,10 +106,18 @@ For every event, Stampbot looks for policy in this order:
 The first file wins. Repository and organization files are not merged. A
 missing file moves lookup to the next source.
 
-Each replica caches valid results, including "no file found", per installation,
-repository, and default branch for `STAMPBOT_REPO_CONFIG_CACHE_SECONDS`
-(default 300). Invalid policy and read failures bypass the cache, so the
-fail-closed paths below always re-read GitHub.
+Each replica caches valid results for `STAMPBOT_REPO_CONFIG_CACHE_SECONDS`
+(default 300). It remembers a repository's own policy, or that there is none,
+per installation, repository, and default branch. It remembers the fallback
+separately, per installation and owner. Most repositories in an organization
+have no file of their own, so the first event from any of them pays for the
+fallback and the rest reuse it.
+
+If a repository's entry held a copy of the organization's policy, that copy could
+start its own 300 seconds just before the original expired, and an edit could
+take twice as long to apply. That's why the caches are separate. Invalid policy
+and read failures bypass both caches, so the fail-closed paths below always
+re-read GitHub.
 
 The organization repository is optional. GitHub returns a repository-level
 `404` when `OWNER/.github` doesn't exist or the App installation doesn't include
@@ -126,12 +137,13 @@ fails closed.
 
 | Component | Owns |
 | --- | --- |
-| `stampbot/http_protocol.py` | Closing the connection after an upgrade offer |
 | `stampbot/main.py` | HTTP routes, body limits, setup gates, and request metrics |
+| `stampbot/http_protocol.py` | Limits on what one connection may send |
 | `stampbot/webhook_handler.py` | Event routing, ChatOps and the review lifecycle |
 | `stampbot/review_requests.py` | Webhook context, sender identity and label event decisions |
 | `stampbot/chatops.py` | ChatOps comment parsing and the help text |
-| `stampbot/repo_policy.py` | Policy lookup, per-replica cache and approver membership checks |
+| `stampbot/comment_limiter.py` | Limits on comments that people without access can cause |
+| `stampbot/repo_policy.py` | Policy lookup, per-replica caches and approver membership checks |
 | `stampbot/github_client.py` | App authentication, installation clients, retries, and GitHub calls |
 | `stampbot/github_operation.py` | Timing and counting shared by the calls an installation makes |
 | `stampbot/github_contents.py` | Repository file reads, and what a `404` on one means |

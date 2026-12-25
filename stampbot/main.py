@@ -3,6 +3,7 @@
 
 """Main FastAPI application."""
 
+import asyncio
 import html
 import json
 import re
@@ -19,6 +20,7 @@ from fastapi.responses import (
     JSONResponse,
     RedirectResponse,
 )
+from starlette.requests import ClientDisconnect
 from starlette.routing import Match
 
 from stampbot.config import is_configured, settings
@@ -56,6 +58,16 @@ configure_telemetry()
 
 # Security limits
 MAX_WEBHOOK_BODY_SIZE = 1024 * 1024  # 1MB - GitHub webhooks are typically much smaller
+# Bodies are read before the signature is checked, so this bounds what clients
+# without the secret can make a replica hold. The chart's memory limit is 512 MiB.
+# It counts bytes, not requests, so that idle connections can't use it up and
+# block real deliveries. For the same reason, and because it refuses health
+# probes too, uvicorn's own limit_concurrency isn't used.
+MAX_BUFFERED_BODY_SIZE = 128 * 1024 * 1024
+# GitHub gives up on a delivery after 10 seconds, so waiting longer can't help.
+BODY_READ_TIMEOUT_SECONDS = 10
+# Without this, the connection stays open for the rest of an unread body.
+CLOSE_CONNECTION = {"Connection": "close"}
 # X-GitHub-Delivery is a GUID such as 72d3162e-cc78-11e3-81ab-4c9367dc0958.
 MAX_DELIVERY_ID_LENGTH = 64
 DELIVERY_ID_PATTERN = re.compile(r"[A-Za-z0-9-]+")
@@ -231,6 +243,24 @@ def _metric_endpoint_label(request: Request) -> str:
     return partial_match or UNMATCHED_ENDPOINT
 
 
+def _parse_content_length(raw: str | None) -> int | None:
+    """Return the size a ``Content-Length`` header declares.
+
+    The HTTP parser already refuses a malformed value. This doesn't rely on it.
+
+    Args:
+        raw: Header value, or None when the request has none.
+
+    Returns:
+        The declared size, or None when the header is missing or malformed.
+    """
+    try:
+        size = int(raw or "")
+    except ValueError:
+        return None
+    return size if size >= 0 else None
+
+
 @app.middleware("http")
 async def metrics_middleware(request: Request, call_next: Any) -> Response:
     """Middleware to track HTTP metrics.
@@ -268,12 +298,12 @@ async def metrics_middleware(request: Request, call_next: Any) -> Response:
         ).observe(duration)
 
         # Track request size (from Content-Length header if available)
-        content_length = request.headers.get("content-length")
-        if content_length:
+        request_size = _parse_content_length(request.headers.get("content-length"))
+        if request_size is not None:
             http_request_size_bytes.labels(
                 method=method,
                 endpoint=endpoint,
-            ).observe(int(content_length))
+            ).observe(request_size)
 
         # Track response size
         response_size = response.headers.get("content-length")
@@ -425,6 +455,32 @@ def _delivery_id_label(raw: str | None) -> str | None:
     return raw
 
 
+class _BodyBudget:
+    """Bytes that the bodies being read may hold together.
+
+    It's only used from the event loop, so it needs no lock.
+    """
+
+    def __init__(self, limit: int) -> None:
+        """Create a budget with nothing held."""
+        self._limit = limit
+        self.held = 0
+
+    def reserve(self, size: int) -> bool:
+        """Hold more bytes, or return False when that would pass the limit."""
+        if self.held + size > self._limit:
+            return False
+        self.held += size
+        return True
+
+    def release(self, size: int) -> None:
+        """Give back bytes that ``reserve`` granted."""
+        self.held -= size
+
+
+_body_budget = _BodyBudget(MAX_BUFFERED_BODY_SIZE)
+
+
 async def _read_body_within_limit(request: Request) -> bytes:
     """Read the request body, stopping as soon as it passes the size limit.
 
@@ -447,7 +503,8 @@ async def _read_body_within_limit(request: Request) -> bytes:
         The complete body.
 
     Raises:
-        HTTPException: 413 once the bytes read exceed ``MAX_WEBHOOK_BODY_SIZE``.
+        HTTPException: 413 once the bytes read exceed ``MAX_WEBHOOK_BODY_SIZE``,
+            or 503 when all bodies together would exceed ``MAX_BUFFERED_BODY_SIZE``.
 
     Note:
         This consumes the stream without caching it on the request, so a later
@@ -455,12 +512,64 @@ async def _read_body_within_limit(request: Request) -> bytes:
         Everything downstream must use the returned bytes.
     """
     body = bytearray()
-    async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_WEBHOOK_BODY_SIZE:
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_WEBHOOK_BODY_SIZE:
+                errors_total.labels(error_type="payload_too_large").inc()
+                raise HTTPException(status_code=413, detail="Request body too large")
+            if not _body_budget.reserve(len(chunk)):
+                errors_total.labels(error_type="body_buffer_full").inc()
+                raise HTTPException(
+                    status_code=503,
+                    detail="Too many uploads in progress",
+                    headers=CLOSE_CONNECTION,
+                )
+            body += chunk
+        return bytes(body)
+    finally:
+        _body_budget.release(len(body))
+
+
+async def _receive_webhook_body(request: Request) -> bytes:
+    """Receive a webhook body within the size, time, and memory limits.
+
+    Args:
+        request: The incoming request, whose stream has not been consumed.
+
+    Returns:
+        The complete body, whose signature is still unchecked.
+
+    Raises:
+        HTTPException: 400 if ``Content-Length`` is malformed or the client
+            disconnects, 408 if the body doesn't arrive in time, 413 if it is
+            too large, 503 if the bodies being read already hold too much memory.
+    """
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        declared_size = _parse_content_length(declared)
+        if declared_size is None:
+            errors_total.labels(error_type="invalid_content_length").inc()
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header")
+        # Refuse a declared-oversize body without reading any of it.
+        if declared_size > MAX_WEBHOOK_BODY_SIZE:
             errors_total.labels(error_type="payload_too_large").inc()
             raise HTTPException(status_code=413, detail="Request body too large")
-        body += chunk
-    return bytes(body)
+
+    try:
+        async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+            return await _read_body_within_limit(request)
+    except TimeoutError:
+        errors_total.labels(error_type="body_read_timeout").inc()
+        raise HTTPException(
+            status_code=408,
+            detail="Timed out waiting for the request body",
+            headers=CLOSE_CONNECTION,
+        ) from None
+    except ClientDisconnect:
+        # Nobody receives this response. It keeps a client that hung up from
+        # being logged and counted as a server error.
+        errors_total.labels(error_type="client_disconnect").inc()
+        raise HTTPException(status_code=400, detail="Client disconnected") from None
 
 
 @app.post("/webhook")
@@ -486,8 +595,10 @@ async def webhook(
         Response dictionary with status and message.
 
     Raises:
-        HTTPException: 400 if event header or JSON invalid, 401 if signature invalid,
-            413 if body too large, 503 if not configured, 500 on internal error.
+        HTTPException: 400 if the event header, ``Content-Length``, or JSON is
+            invalid or the client disconnects, 401 if the signature is invalid,
+            408 if the body is too slow, 413 if it is too large, 503 if not
+            configured or too busy, 500 on internal error.
     """
     # Check if app is configured
     if not is_configured():
@@ -500,15 +611,7 @@ async def webhook(
         errors_total.labels(error_type="missing_event").inc()
         raise HTTPException(status_code=400, detail="Missing X-GitHub-Event header")
 
-    # Refuse a declared-oversize body without reading any of it.
-    content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > MAX_WEBHOOK_BODY_SIZE:
-        errors_total.labels(error_type="payload_too_large").inc()
-        raise HTTPException(status_code=413, detail="Request body too large")
-
-    # Read the raw body for signature verification, enforcing the limit as the
-    # bytes arrive rather than after they are all in memory.
-    body = await _read_body_within_limit(request)
+    body = await _receive_webhook_body(request)
 
     # Verify signature
     if not webhook_handler.verify_signature(body, x_hub_signature_256):
