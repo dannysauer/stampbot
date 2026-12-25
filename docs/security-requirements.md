@@ -16,6 +16,10 @@ model or a review of the environment where Stampbot runs.
 - Accumulate the body in one contiguous buffer. The client also chooses the
   chunk size, and a list of chunks pays a separate object header and pointer
   per chunk, so an upload paced in tiny chunks would cost many times its length.
+- Ignore everything that follows a `CONNECT` or an upgrade offer, and close the
+  connection after the answer. Uvicorn's parser can take the rest of that
+  request's body for a new request. A proxy that forwards `Upgrade` and reuses
+  connections could then mix up its clients' requests.
 - Treat every payload field as untrusted after signature verification.
 
 A matching signature proves that the sender knew the webhook secret and that

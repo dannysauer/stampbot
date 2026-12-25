@@ -126,6 +126,7 @@ fails closed.
 
 | Component | Owns |
 | --- | --- |
+| `stampbot/http_protocol.py` | Closing the connection after an upgrade offer |
 | `stampbot/main.py` | HTTP routes, body limits, setup gates, and request metrics |
 | `stampbot/webhook_handler.py` | Event routing, ChatOps and the review lifecycle |
 | `stampbot/review_requests.py` | Webhook sender identity and label event decisions |

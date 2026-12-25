@@ -24,6 +24,10 @@ The default bind address is `0.0.0.0:8000`.
 `/health` is a shallow liveness signal. `/ready` reports whether Stampbot can
 serve webhooks or can still serve first-run setup. It does not call GitHub.
 
+Stampbot doesn't support protocol upgrades. It answers a request that offers one
+without reading its body, then closes the connection. If a proxy adds an upgrade
+offer to a webhook, Stampbot therefore rejects it.
+
 ## Setup access
 
 Setup is available only when `STAMPBOT_SETUP_ENABLED=true`. It also requires a
