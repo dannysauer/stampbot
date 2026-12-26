@@ -2251,3 +2251,19 @@ required_title_patterns = ["("]
     assert "Stampbot can't use stampbot.toml in octocat/hello-world" in review_body
     assert "Invalid regex pattern" in review_body
     assert DEFAULTS_INVALID not in review_body
+
+
+@pytest.mark.asyncio
+async def test_team_rule_without_an_owner_login_blocks_without_a_lookup(
+    webhook_handler, mock_github_client
+):
+    """Test a payload that names no owner can't satisfy a team rule."""
+    payload = load_org_fixture("pr_labeled_autoapprove")
+    del payload["repository"]["owner"]["login"]
+    mock_github_client.get_repo_file.return_value = 'allowed_teams = ["release-team"]'
+
+    result = await webhook_handler.handle_event("pull_request", payload)
+
+    assert result["status"] == "ignored"
+    mock_github_client.check_team_membership.assert_not_called()
+    mock_github_client.approve_pr.assert_not_called()

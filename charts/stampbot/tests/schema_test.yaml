@@ -1,0 +1,53 @@
+# Copyright 2026 Danny Sauer
+# SPDX-License-Identifier: Apache-2.0
+
+suite: Values schema tests
+templates:
+  - service.yaml
+tests:
+  - it: should reject a misspelled top-level value
+    set:
+      autoscalling:
+        enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: autoscalling
+
+  - it: should accept the values a parent chart passes
+    set:
+      global:
+        imageRegistry: registry.example.com
+      enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+
+  - it: should reject a Service type the template can't complete
+    set:
+      service.type: ExternalName
+    asserts:
+      - failedTemplate:
+          errorPattern: /service/type
+
+  - it: should reject a target port it would ignore
+    set:
+      service.targetPort: 9000
+    asserts:
+      - failedTemplate:
+          errorPattern: /service/targetPort
+
+  - it: should accept the target port that older charts set by default
+    set:
+      service.targetPort: 8000
+    asserts:
+      - equal:
+          path: spec.ports[0].targetPort
+          value: http
+
+  - it: should render a NodePort Service
+    set:
+      service.type: NodePort
+    asserts:
+      - equal:
+          path: spec.type
+          value: NodePort

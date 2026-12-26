@@ -1,0 +1,32 @@
+[project]
+name = "vex-triage"
+version = "0.1.0"
+description = "Assess new scanner findings and propose OpenVEX statements for Stampbot"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.14,<3.15"
+dependencies = ["anthropic==2.25.0"]
+
+[project.scripts]
+vex-triage = "vex_triage.cli:main"
+
+[dependency-groups]
+dev = ["mypy==2.5.0", "pytest==9.2.0", "pytest-cov==7.1.0"]
+
+[build-system]
+requires = ["uv_build==0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+extend = "../../pyproject.toml"
+
+[tool.ruff.lint.extend-per-file-ignores]
+"tests/*" = ["D", "S101"]
+
+[tool.mypy]
+strict = true
+files = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=vex_triage --cov-branch --cov-report=term-missing --cov-fail-under=100"

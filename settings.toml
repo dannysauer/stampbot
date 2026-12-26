@@ -23,8 +23,10 @@ otel_insecure = false
 # otel_endpoint = ""  # Set via env var or .secrets.toml
 
 # Repository policy (stampbot.toml) is cached in memory per installation,
-# repository, and default branch for this many seconds. A policy edit takes
-# effect after the cache entry expires. Set to 0 to read policy on every event.
+# repository, and default branch for this many seconds. The organization policy
+# that repositories fall back to is cached once per installation and owner. A
+# policy edit takes effect after the entry expires. Set to 0 to read policy on
+# every event.
 repo_config_cache_seconds = 300
 
 # Metrics use a separate listener so the public webhook port never serves them.

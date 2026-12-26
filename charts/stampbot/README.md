@@ -59,7 +59,7 @@ use Bash and assume the repository root only when they refer to local files.
 
 You need:
 
-- Helm. The repository pins Helm 4.2.3 in [`.tool-versions`](../../.tool-versions).
+- Helm. The repository pins its version in [`.tool-versions`](../../.tool-versions).
 - `kubectl` access to the target namespace.
 - Permission to create and manage the resources enabled in your values.
 - A public HTTPS route that GitHub can reach at `/webhook`.
@@ -712,7 +712,7 @@ Review the rules when any of these conditions applies:
 - Another injected container needs a new egress path.
 
 The application container always listens for main HTTP traffic on port 8000.
-`service.targetPort` does not change that port.
+Set `service.port` to change the port the Service exposes.
 
 Render the policy before rollout:
 
@@ -773,6 +773,11 @@ for the published releases.
 Helm values. Earlier application versions ignore the key. Before rolling
 back, disable the affected approval paths or restore independent review
 requirements and verify they apply.
+
+Charts after 2.1.0 reject values that earlier charts ignored. Before upgrading,
+remove `service.targetPort`, `service.type: ExternalName`, and any top-level key
+that isn't in the [values reference](#values-reference). Rendering the target
+chart with your values, as shown below, reports each one.
 
 Chart 2.0.0 uses the same values and templates as 1.1.0. The application
 changes even if your values file doesn't. A nonempty `image.tag` overrides
@@ -907,10 +912,9 @@ targets. It needs Helm, kubeconform, and Docker. The
 matrix.
 
 The checked-in [values schema](values.schema.json) runs during Helm lint,
-install, and upgrade. It validates many nested types and constraints. Unknown
-top-level keys are still accepted, and raw Kubernetes maps receive their full
-validation only when Helm renders them and Kubernetes or kubeconform reads the
-result.
+install, and upgrade. It rejects unknown keys at the top level and in the chart's
+own nested values. Raw Kubernetes maps, such as `affinity`, are checked only when
+Kubernetes or kubeconform reads the rendered result.
 
 ## Values reference
 
@@ -944,9 +948,8 @@ fields through without a chart-specific sub-schema.
 
 | Value | Type and constraint | Default | Effect |
 | --- | --- | --- | --- |
-| `service.type` | `ClusterIP`, `NodePort`, `LoadBalancer`, or `ExternalName` | `ClusterIP` | Sets the main Service type. Do not use `ExternalName`: the template cannot set its required `spec.externalName` field. |
+| `service.type` | `ClusterIP`, `NodePort`, or `LoadBalancer` | `ClusterIP` | Sets the main Service type. |
 | `service.port` | Integer, 1–65535 | `80` | Sets the main Service port and Ingress backend port. |
-| `service.targetPort` | Integer, 1–65535 | `8000` | Reserved. The Service targets the named `http` port and the container listens on 8000. |
 | `service.annotations` | Map | `{}` | Adds annotations to the main Service. |
 | `metrics.enabled` | Boolean | `false` | Starts the dedicated listener and creates its ClusterIP Service. |
 | `metrics.port` | Integer, 1–65535 except 8000 | `9090` | Sets the metrics container and Service port. |
@@ -994,7 +997,7 @@ fields through without a chart-specific sub-schema.
 | Value | Type and constraint | Default | Effect |
 | --- | --- | --- | --- |
 | `config.logLevel` | Non-empty string | `INFO` | Sets `STAMPBOT_LOG_LEVEL`. Use a standard Python logging level. |
-| `config.repoConfigCacheSeconds` | Integer, minimum 0 | `300` | Sets `STAMPBOT_REPO_CONFIG_CACHE_SECONDS`, the seconds a repository's parsed `stampbot.toml` stays in memory. A policy edit takes effect after this delay. `0` reads policy on every event. |
+| `config.repoConfigCacheSeconds` | Integer, minimum 0 | `300` | Sets `STAMPBOT_REPO_CONFIG_CACHE_SECONDS`, the seconds a parsed policy, from the repository or its organization, stays in memory. A policy edit takes effect after this delay. `0` reads policy on every event. |
 | `config.otelEnabled` | Boolean | `false` | Enables Stampbot OpenTelemetry instrumentation. |
 | `config.otelEndpoint` | String | Empty | Sets the OTLP gRPC endpoint. An empty value prevents exporter creation. |
 | `config.otelServiceName` | Non-empty string | `stampbot` | Sets the OpenTelemetry service name. |
@@ -1030,11 +1033,12 @@ PodDisruptionBudget can block voluntary eviction.
 - The default NetworkPolicy limits ports and selectors, not HTTPS hostnames.
 - Existing credential and CA Secrets are outside Helm's lifecycle.
 - The chart test hooks do not test public routing or controller behavior.
-- Schema validation catches many nested errors but accepts unknown top-level
-  keys.
-- `service.targetPort` and the legacy `opentelemetry.*` values are reserved.
-- `service.type=ExternalName` passes the chart schema, but the Kubernetes API
-  rejects the rendered Service because `spec.externalName` is absent.
+- Schema validation rejects unknown top-level keys, so a misspelled value stops
+  the install. It doesn't check the contents of raw Kubernetes maps, such as
+  `affinity`.
+- A parent chart can set `global` and `enabled`. Stampbot's templates don't read
+  either one.
+- The legacy `opentelemetry.*` values are reserved.
 
 Use the [operations runbook](../../docs/operations.md) for incident checks. Send
 vulnerability reports through the private process in

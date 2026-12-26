@@ -16,10 +16,26 @@ model or a review of the environment where Stampbot runs.
 - Accumulate the body in one contiguous buffer. The client also chooses the
   chunk size, and a list of chunks pays a separate object header and pointer
   per chunk, so an upload paced in tiny chunks would cost many times its length.
+- Bound how long each body may take, and how much memory all of them may hold
+  together. A client that stops sending otherwise keeps its buffer for as long as
+  it likes. Count bytes, not requests, or idle connections can use up the limit
+  and block real deliveries.
+- Refuse data past that bound instead of making it wait. The server buffers the
+  first part of a waiting request's body, so a queue needs memory too.
+- Never let that bound refuse a health probe. Uvicorn's `limit_concurrency`
+  counts idle connections and answers `503` to everything past the limit, so
+  that many silent clients could make Kubernetes restart the Pod.
+- Bound what the server buffers around a body: the request line, headers, chunk
+  extensions, trailers, and requests sent ahead of a response. The application
+  can't see any of these arrive, and Uvicorn's default parser has no limit.
+- Drop trailers. A field that arrives after the body must not pass for a header.
 - Ignore everything that follows a `CONNECT` or an upgrade offer, and close the
   connection after the answer. Uvicorn's parser can take the rest of that
   request's body for a new request. A proxy that forwards `Upgrade` and reuses
   connections could then mix up its clients' requests.
+- Measure what a parser costs before choosing it for its limits. Uvicorn's `h11`
+  parser has a header limit, but it's written in Python. One client sending a
+  body in one-byte chunks at 1.5 MB/s kept it busy enough to fail health probes.
 - Treat every payload field as untrusted after signature verification.
 
 A matching signature proves that the sender knew the webhook secret and that
@@ -44,6 +60,8 @@ untrusted input.
 - Create and dismiss reviews only under Stampbot's App identity.
 - Never merge pull requests or change branch protection.
 - Keep `reapprove` an explicit repository choice.
+- Limit comments that someone without repository access can cause, per pull
+  request and per installation. Never apply that limit to a dismissal.
 
 GitHub branch rules remain the final enforcement boundary.
 
@@ -59,7 +77,8 @@ GitHub branch rules remain the final enforcement boundary.
 - Stop automation when GitHub exposes a fallback repository but cannot complete
   its policy read.
 - Cache only valid policy results, never a read failure or an invalid file.
-- Bound cached policy age to `STAMPBOT_REPO_CONFIG_CACHE_SECONDS`. A policy
+- Bound cached policy age to `STAMPBOT_REPO_CONFIG_CACHE_SECONDS`. Never build
+  one cached entry from another, which would add their ages together. A policy
   edit can lag by that long on each replica; set `0` where tightening must
   apply immediately.
 - Reject unknown permission names and invalid command lists.
@@ -69,7 +88,9 @@ GitHub branch rules remain the final enforcement boundary.
 
 Service defaults may apply after GitHub finds no applicable policy file. They
 also apply when the optional `OWNER/.github` repository doesn't exist or isn't
-part of the App installation.
+part of the App installation. When GitHub shows that repository but answers `404`
+for the file, Stampbot takes it to have no policy, because an empty repository
+gives the same answer.
 
 ## Protect credentials and setup
 
@@ -120,6 +141,8 @@ Spans can contain repository, user, pull request, and installation context.
 - Do not mount a service-account token unless a container needs the Kubernetes
   API.
 - Keep the root filesystem read-only and bound writable temporary storage.
+- Keep application code and dependencies owned by root in the image, so the app's
+  user can't change them even where the root filesystem is writable.
 - Drop Linux capabilities and block privilege escalation.
 - Run as a non-root user with a runtime-default seccomp profile.
 - Avoid blanket namespace and pod selectors in enabled NetworkPolicy rules.
@@ -161,7 +184,9 @@ provenance commands.
 
 - Name the failed operation without printing credential values.
 - Return generic internal errors to webhook callers.
-- Scrub common token forms before logging exceptions.
+- Scrub GitHub tokens from every log record, including records from third-party
+  loggers and exception text. Match the documented prefixes, not a fixed length:
+  installation tokens grew from 40 characters to about 520 in 2026.
 - Preserve enough structured context to correlate a failure with a delivery.
 - Remove private repository, customer, account, and cloud identifier data before
   sharing evidence.

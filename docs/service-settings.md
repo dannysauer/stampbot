@@ -28,13 +28,13 @@ Environment variables use the `STAMPBOT_` prefix. Keep `.env` and
 | `STAMPBOT_HOST` | `host` | string | `0.0.0.0` | No | Bind address used by `python -m stampbot`. |
 | `STAMPBOT_PORT` | `port` | integer | `8000` | No | HTTP port used by `python -m stampbot`. |
 | `STAMPBOT_LOG_LEVEL` | `log_level` | string | `INFO` | No | Python and Uvicorn log threshold. |
-| `STAMPBOT_LOG_FORMAT` | `log_format` | enum | `auto` | No | `json`, `console`, or `auto`. Auto chooses JSON in Kubernetes and console elsewhere. An unknown value chooses JSON. |
+| `STAMPBOT_LOG_FORMAT` | `log_format` | enum | `auto` | No | `json`, `console`, or `auto`. Auto chooses JSON in Kubernetes and console elsewhere. An unknown value chooses JSON. With `python -m stampbot`, Uvicorn's lines use the same format. |
 | `STAMPBOT_CLIENT_IP_HEADER` | `client_ip_header` | string | `X-Forwarded-For` | No | Header used for the request log's `client_ip`. An empty string uses the direct peer address. Trust this value only when a controlled proxy overwrites the header. |
 | `STAMPBOT_OTEL_ENABLED` | `otel_enabled` | boolean | `false` | No | Enables FastAPI and logging instrumentation. |
 | `STAMPBOT_OTEL_ENDPOINT` | `otel_endpoint` | string | unset | With tracing | OTLP gRPC endpoint. Without it, Stampbot logs a warning and exports no spans. |
 | `STAMPBOT_OTEL_SERVICE_NAME` | `otel_service_name` | string | `stampbot` | No | OpenTelemetry service name. |
 | `STAMPBOT_OTEL_INSECURE` | `otel_insecure` | boolean | `false` | No | Permits plaintext OTLP gRPC for a non-HTTPS endpoint when `true`. An HTTPS endpoint always uses TLS. |
-| `STAMPBOT_REPO_CONFIG_CACHE_SECONDS` | `repo_config_cache_seconds` | integer, minimum 0 | `300` | No | Seconds a repository's parsed policy stays in memory per replica. A policy edit takes effect after the entry expires. `0` reads policy on every event. A negative, boolean, or non-integer value stops startup with a `ValueError`. The value is read once at startup. Errors are never cached. |
+| `STAMPBOT_REPO_CONFIG_CACHE_SECONDS` | `repo_config_cache_seconds` | integer, minimum 0 | `300` | No | Seconds a repository's parsed policy, and the organization policy it falls back to, stay in memory per replica. A policy edit takes effect after the entry expires. `0` reads policy on every event. A negative, boolean, or non-integer value stops startup with a `ValueError`. The value is read once at startup. Errors are never cached. |
 | `STAMPBOT_SETUP_ENABLED` | `setup_enabled` | boolean | `false` | No | Opens setup on an unconfigured instance. It closes after credentials appear. |
 | `STAMPBOT_SETUP_ALLOW_CONFIGURED` | `setup_allow_configured` | boolean | `false` | No | Reopens setup after credentials exist. Use only during deliberate reprovisioning. |
 | `STAMPBOT_BASE_URL` | `base_url` | URL | unset | With setup | Trusted public origin for manifest callback and webhook URLs. HTTPS is required except on localhost. Request headers are never a fallback. |

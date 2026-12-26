@@ -30,6 +30,7 @@ make dev            # Run with hot-reload (uvicorn --reload)
 make lint           # Run ruff + mypy
 make format         # Format with ruff format + ruff --fix
 make test           # Run pytest with coverage
+make test-vex-triage  # Type-check and test tools/vex-triage (needs uv)
 
 # Run single test (note: uses venv explicitly)
 .venv/bin/pytest tests/test_webhook_handler.py::test_function_name -v
@@ -77,10 +78,18 @@ GitHub Webhook -> POST /webhook -> WebhookHandler.handle_event()
 
 **Core modules in `stampbot/`:**
 - `main.py` - FastAPI app, webhook, health, readiness, and setup endpoints
-- `http_protocol.py` - Uvicorn protocol subclass that closes the connection after an upgrade offer
+- `http_protocol.py` - Uvicorn protocol subclass that limits what one connection may send
 - `webhook_handler.py` - Event routing, label/chatops processing
+- `review_requests.py` - Typed webhook context and the label decisions made from it
+- `chatops.py` - ChatOps comment parsing and the help text
+- `comment_limiter.py` - Limits on comments that people without access can cause
 - `repo_policy.py` - Repository policy lookup (stampbot.toml, org fallback, defaults) with a short cache
 - `github_client.py` - GitHub API with app authentication (JWT)
+- `github_operation.py` - Timing and counting for one GitHub operation. Add new
+  operations through `GitHubAppClient._operation` so they get a span, metrics, and
+  redacted failure logs
+- `github_contents.py` - Repository file reads that tell a missing file from a failed read
+- `redaction.py` - GitHub token pattern and the function that removes it from text
 - `installation_auth.py` - Installation credentials with a per-installation exchange lock, span, and metrics
 - `config.py` - Dynaconf-based configuration (env vars, settings.toml, per-repo stampbot.toml)
 - `manifest.py` - GitHub App manifest creation for easy setup
@@ -305,6 +314,11 @@ VEX statements ship with the release image, so downstream users see why the
 finding doesn't apply. Follow [docs/vex.md](docs/vex.md). Fix the dependency or
 base image instead when you can't show the vulnerable code is unreachable.
 
+The scheduled scan drafts statements with `tools/vex-triage`, a separate uv
+project with its own lockfile and tests. It describes Stampbot to the model in
+`src/vex_triage/assessor.py`. Update that description when the app parses a new
+kind of input, runs another program, or connects to another service.
+
 ### Adding Dependencies
 
 1. Add to `pyproject.toml` under `[tool.poetry.dependencies]`
@@ -471,7 +485,10 @@ curl http://localhost:8000/ready    # readiness (503 only if unconfigured AND se
 
 - Monitor `stampbot_github_api_rate_limit_remaining` metric
 - Installation tokens are cached per installation and repository policy per
-  repository (`STAMPBOT_REPO_CONFIG_CACHE_SECONDS`); see `docs/reference.md`
+  repository, with the organization fallback per owner
+  (`STAMPBOT_REPO_CONFIG_CACHE_SECONDS`); see `docs/reference.md`
+- `comment_limiter.py` caps comments that anyone can trigger. Send a new comment
+  of that kind through it; never send a dismissal through it
 - Use conditional requests where possible
 
 ## CI/CD Pipeline
