@@ -33,8 +33,8 @@ process in the [security policy](SECURITY.md).
 You need Git and Make. Stampbot supports Python 3.11 through 3.14, and CI tests
 each version.
 
-The pinned contributor toolchain uses Python 3.14.6 and Poetry 2.4.1. Chart work
-uses Helm 4.2.3. CI reads the same version files.
+The pinned tool versions are in `.python-version` and `.tool-versions`. CI reads
+the same files.
 
 If you use [mise](https://mise.jdx.dev/), install the pinned tools from the
 repository root:
@@ -44,7 +44,8 @@ mise install
 ```
 
 If you don't use mise, install a supported Python version and Poetry yourself.
-Install Helm, Docker, and kubeconform before you work on the chart.
+Install Helm, Docker, and kubeconform before you work on the chart, and uv before
+you work on `tools/vex-triage`.
 
 Fork the repository and clone your fork. Then run these commands from the
 repository root:
@@ -99,9 +100,9 @@ make pre-commit
 The `poetry-export` hook generates `requirements.txt` from the Poetry sources.
 Review and stage that generated change. Do not edit `requirements.txt` by hand.
 
-`constraints.txt` pins the installer used by the container build. Change it
-only when the build-tool constraint itself changes, and include the package
-hash from the published distribution.
+The container build installs with the pip that its Python base image bundles.
+Renovate updates that image's digest, so there's no separate pip version to
+maintain.
 
 ### Change GitHub Actions
 
@@ -142,6 +143,7 @@ normal local commands.
 | --- | --- |
 | Any change | `make pre-commit` |
 | Python behavior | `make lint` and `make test` |
+| `tools/vex-triage` | `make lint` and `make test-vex-triage` |
 | Helm chart or Kubernetes manifest | `make helm-test` |
 | Dependency metadata | `poetry lock`; `make install-dev`; `make pre-commit` |
 

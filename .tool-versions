@@ -2,3 +2,4 @@
 actionlint 1.7.12
 helm 4.3.3
 poetry 2.5.3
+uv 0.14.0

@@ -1,5 +1,7 @@
 """Tests for configuration module."""
 
+import dataclasses
+import inspect
 import re
 from unittest.mock import MagicMock, patch
 
@@ -250,6 +252,23 @@ def test_repo_config_bounds_label_lists(setting):
     labels.append("extra")
     with pytest.raises(ValueError, match=f"{setting} contains too many entries"):
         RepoConfig.from_toml(f"{setting} = {labels!r}")
+
+
+def test_repo_config_accepts_exactly_the_documented_settings():
+    """Test the defaults and the constructor can't drift apart."""
+    parameters = set(inspect.signature(RepoConfig).parameters)
+
+    assert parameters - {"config_error", "config_error_detail"} == set(REPO_CONFIG_DEFAULTS)
+
+
+def test_repo_config_can_be_copied():
+    """Test a validated config is valid input for its own constructor."""
+    config = RepoConfig.from_toml('allowed_authors = ["octocat", "@acme/release-team"]')
+
+    copy = dataclasses.replace(config, reapprove=True, allowed_users=None, allowed_teams=None)
+
+    assert copy.allowed_authors == config.allowed_authors
+    assert copy.reapprove is True
 
 
 def test_repo_config_detaches_valid_command_lists():

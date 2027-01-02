@@ -10,6 +10,7 @@ import sys
 import structlog
 
 from stampbot.config import settings
+from stampbot.redaction import redact_tokens
 
 
 def is_running_in_kubernetes() -> bool:
@@ -31,20 +32,42 @@ def _get_log_renderer() -> structlog.types.Processor:
         JSON renderer for Kubernetes/production, console renderer for local dev.
     """
     log_format = settings.log_format.lower()
+    if log_format == "console" or (log_format == "auto" and not is_running_in_kubernetes()):
+        # The default formatter depends on whether rich is installed. Rich wraps
+        # long lines, which would split a token before it can be redacted, and
+        # prints local variables.
+        return structlog.dev.ConsoleRenderer(
+            colors=True, exception_formatter=structlog.dev.plain_traceback
+        )
+    # JSON is also the safe choice for an unknown format.
+    return structlog.processors.JSONRenderer()
 
-    if log_format == "json":
-        return structlog.processors.JSONRenderer()
-    elif log_format == "console":
-        return structlog.dev.ConsoleRenderer(colors=True)
-    elif log_format == "auto":
-        # Auto-detect: use JSON in Kubernetes, console otherwise
-        if is_running_in_kubernetes():
-            return structlog.processors.JSONRenderer()
-        else:
-            return structlog.dev.ConsoleRenderer(colors=True)
-    else:
-        # Unknown format, default to JSON for safety
-        return structlog.processors.JSONRenderer()
+
+def _redact_rendered_line(
+    _logger: object, _method_name: str, rendered: structlog.typing.EventDict
+) -> str:
+    """Remove GitHub tokens from a finished log line.
+
+    This runs after the renderer, so it covers the message, every extra field,
+    and exception text, whichever library logged them.
+
+    Args:
+        _logger: Logger that emitted the record. Unused.
+        _method_name: Log method name. Unused.
+        rendered: Line from the renderer. Structlog types it as an event dict.
+
+    Returns:
+        The line without GitHub tokens.
+    """
+    return redact_tokens(str(rendered))
+
+
+def _drop_color_message(
+    _logger: object, _method_name: str, event_dict: structlog.typing.EventDict
+) -> structlog.typing.EventDict:
+    """Remove the copy of the message that Uvicorn adds with terminal colors."""
+    event_dict.pop("color_message", None)
+    return event_dict
 
 
 def configure_logging() -> None:
@@ -85,11 +108,16 @@ def configure_logging() -> None:
 
     # ProcessorFormatter ensures uvicorn access logs and every other stdlib
     # logger produce the same structured output as application logs.
+    # The console renderer formats exceptions itself; JSON needs them as text.
+    json_output = isinstance(renderer, structlog.processors.JSONRenderer)
     formatter = structlog.stdlib.ProcessorFormatter(
         processors=[
             structlog.stdlib.ExtraAdder(),
+            _drop_color_message,
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            *([structlog.processors.format_exc_info] if json_output else []),
             renderer,
+            _redact_rendered_line,
         ],
         foreign_pre_chain=shared_processors,
     )

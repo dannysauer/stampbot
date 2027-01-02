@@ -39,8 +39,10 @@ filter that the service defaults set.
 Each replica keeps the result, including "no file found", in memory for
 `STAMPBOT_REPO_CONFIG_CACHE_SECONDS` (default 300). Within that window, events
 for the same installation, repository, and default branch reuse the parsed
-policy without reading GitHub. Invalid policy and read failures aren't cached,
-so a corrected file applies on the next event.
+policy without reading GitHub. An organization's file is kept once for all the
+repositories that fall back to it. An edit to either file applies within that
+window. Invalid policy and read failures aren't cached, so a corrected file
+applies on the next event.
 
 ## Policy keys
 

@@ -1,10 +1,14 @@
 """Tests for logging configuration."""
 
+import json
 import logging
 import os
 from unittest.mock import patch
 
+import pytest
 import structlog
+
+from stampbot.logger import configure_logging
 
 
 def test_is_running_in_kubernetes_true():
@@ -148,3 +152,71 @@ def test_configure_logging_installs_stdlib_handler():
         root = logging.getLogger()
         assert len(root.handlers) == 1
         assert isinstance(root.handlers[0].formatter, structlog.stdlib.ProcessorFormatter)
+
+
+def test_uvicorns_colored_message_is_not_logged_twice(capsys):
+    """Test a Uvicorn record keeps its fields but not the terminal-colored copy."""
+    with patch("stampbot.logger.settings") as mock_settings:
+        mock_settings.log_format = "json"
+        mock_settings.log_level = "INFO"
+        configure_logging()
+
+    logging.getLogger("uvicorn.error").info(
+        "Started process", extra={"color_message": "\x1b[36mStarted\x1b[0m", "pid": 7}
+    )
+
+    record = json.loads(capsys.readouterr().out)
+    assert (record["event"], record["pid"]) == ("Started process", 7)
+    assert "color_message" not in record
+
+
+# Installation tokens were 40 characters until GitHub moved them to
+# `ghs_APPID_JWT`, which contains dots, dashes, and underscores.
+FAKE_JWT = ".".join(("eyJhbGciOiJSUzI1NiJ9", "eyJpc3MiOiJnaXRodWIifQ", "c2ln-bmF0_dXJl" * 24))
+FAKE_TOKENS = {
+    "opaque": "ghs_" + "x" * 36,
+    "stateless": f"ghs_123456_{FAKE_JWT}",
+}
+
+
+@pytest.mark.parametrize("token", FAKE_TOKENS.values(), ids=FAKE_TOKENS)
+@pytest.mark.parametrize("log_format", ["json", "console"])
+def test_tokens_are_redacted_from_third_party_records(capsys, log_format, token):
+    """Test a library's record can't carry a token out in any of its parts."""
+    with patch("stampbot.logger.settings") as mock_settings:
+        mock_settings.log_format = log_format
+        mock_settings.log_level = "DEBUG"
+        configure_logging()
+
+    try:
+        raise RuntimeError(f"exchange returned {token}")
+    except RuntimeError:
+        logging.getLogger("github.Requester").exception(
+            "POST /access_tokens ==> 201 %s",
+            {"token": token},
+            extra={"response": {"nested": [token]}},
+        )
+
+    output = capsys.readouterr().out
+    assert "POST /access_tokens" in output
+    assert "RuntimeError" in output
+    assert output.count("[REDACTED]") >= 3
+    assert token[-12:] not in output
+
+
+def test_json_exceptions_include_the_traceback(capsys):
+    """Test a JSON record explains an exception instead of naming its objects."""
+    with patch("stampbot.logger.settings") as mock_settings:
+        mock_settings.log_format = "json"
+        mock_settings.log_level = "INFO"
+        configure_logging()
+
+    try:
+        raise ValueError("broken")
+    except ValueError:
+        logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
+
+    record = json.loads(capsys.readouterr().out)
+    assert record["event"] == "Exception in ASGI application"
+    assert "Traceback (most recent call last)" in record["exception"]
+    assert record["exception"].endswith("ValueError: broken")

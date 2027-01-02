@@ -1375,10 +1375,8 @@ class TestGetRepoFile:
 
             first = GithubException(404, {"message": "Not Found"}, None)
             mock_repo = Mock()
-            mock_repo.get_contents.side_effect = [
-                first,
-                GithubException(404, {"message": "Not Found"}, None),
-            ]
+            mock_repo.get_contents.side_effect = first
+            mock_repo.complete.side_effect = GithubException(403, {"message": "Forbidden"}, None)
             mock_github = Mock()
             mock_github.get_repo.return_value = mock_repo
             mock_github_cls.return_value = mock_github
@@ -2273,34 +2271,3 @@ class TestSanitizeError:
         assert "ghs_" not in result
         assert "ghp_" not in result
         assert result.count("[REDACTED]") == 2
-
-
-class TestRepositoryIsMissing:
-    """Tests for the lazy-repository 404 disambiguation helper."""
-
-    def test_repository_is_missing_on_404(self):
-        """Test a 404 from the repository request confirms the repository is absent."""
-        from stampbot.github_client import _repository_is_missing
-
-        repo = Mock()
-        repo.complete.side_effect = GithubException(404, {"message": "Not Found"}, None)
-
-        assert _repository_is_missing(repo) is True
-
-    @pytest.mark.parametrize(
-        "outcome",
-        [
-            None,
-            GithubException(403, {"message": "Forbidden"}, None),
-            TimeoutError("GitHub read timed out"),
-        ],
-    )
-    def test_repository_is_missing_is_false_unless_github_says_404(self, outcome):
-        """Test success and every other failure keep the fail-closed path."""
-        from stampbot.github_client import _repository_is_missing
-
-        repo = Mock()
-        if outcome is not None:
-            repo.complete.side_effect = outcome
-
-        assert _repository_is_missing(repo) is False

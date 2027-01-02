@@ -24,6 +24,7 @@ operational procedures, reference facts, and design discussion separate.
 | Look up routes, events, commands, metrics, or artifacts | [Interface reference](reference.md) |
 | Diagnose a webhook, review, credential, or deployment failure | [Operations runbook](operations.md) |
 | Record a scanner finding that doesn't affect Stampbot | [Record a VEX statement](vex.md) |
+| Review what the scheduled scan proposes, or give it an API key | [Review the scan's proposals](vex.md#review-what-the-scheduled-scan-proposes) |
 
 ## Understand the design
 

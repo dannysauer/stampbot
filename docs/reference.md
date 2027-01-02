@@ -12,7 +12,7 @@ The default bind address is `0.0.0.0:8000`.
 | `GET /` | `200` JSON with `app`, `version`, and `status`. | `307` to `/setup` when setup is available and credentials are absent. |
 | `GET /health` | `200 {"status":"healthy"}`. | None defined. |
 | `GET /ready` | `200` when configured or setup is available. | `503` when neither condition is true. |
-| `POST /webhook` | `200` handler result after authentication and parsing. | `400`, `401`, `413`, `503`, or `500`. |
+| `POST /webhook` | `200` handler result after authentication and parsing. | `400`, `401`, `408`, `413`, `503`, or `500`. |
 | `GET /setup` | `200` GitHub App manifest form while setup is available. | `403` when closed; `503` for a missing or invalid base URL. |
 | `GET /setup/callback` | `200` credential page for a valid manifest code. | `403`, `422`, or `500`. |
 | `GET /setup/status` | `200` with `configured` and `setup_enabled` while setup is available. | `403` when setup is closed. |
@@ -62,13 +62,20 @@ the operator.
 Stampbot verifies the signature before parsing JSON. It compares signatures in
 constant time.
 
+The server answers `400` once an unfinished request line and headers pass 16 KiB.
+Larger headers can still pass when they arrive in one network read. It also
+answers `400` to a malformed `Content-Length`, and to a client that sends more
+than eight requests ahead of the response in progress. All of these happen before
+Stampbot handles the request, so none appears in the metrics.
+
 | HTTP status | Cause |
 | --- | --- |
 | `200` | Authentication and parsing succeeded. The handler result may be `success`, `ignored`, `ok`, or `error`. |
-| `400` | The event header is missing or the body is invalid JSON. |
+| `400` | The event header is missing, the request is malformed, the body is invalid JSON, or the client disconnected before sending all of it. |
 | `401` | The signature is missing or does not match. |
+| `408` | The body didn't arrive within 10 seconds. Stampbot closes the connection. |
 | `413` | The declared body exceeds 1 MiB, or the bytes read pass 1 MiB. Stampbot stops buffering at that point; the server drains and discards the rest of the request. |
-| `503` | At least one App credential is missing. |
+| `503` | At least one App credential is missing, or the bodies the replica is receiving already hold 128 MiB. Stampbot closes the connection in the second case. |
 | `500` | An explicit dismissal failed or the handler raised an unhandled exception. |
 
 When label removal or a ChatOps unapprove command requests dismissal, Stampbot
@@ -109,11 +116,24 @@ event. Once GitHub makes the organization repository available to the App, a
 failure reading its policy does too. A readable but invalid file also stops
 automation.
 
-Valid results, including a missing file, stay in memory per replica for
-`STAMPBOT_REPO_CONFIG_CACHE_SECONDS` (default 300). Invalid policy and read
-failures are never cached. `stampbot_repo_config_loads_total{status="cached"}`
-counts events served from that cache; a cache hit creates no
-`webhook.get_repo_config` span.
+Valid results stay in memory per replica for
+`STAMPBOT_REPO_CONFIG_CACHE_SECONDS` (default 300). One cache holds each
+repository's own policy, or the fact that it has none. A second holds what an
+owner's repositories fall back to, so one read of the organization's file serves
+all of them. Neither entry extends the other, so a cached policy is never older
+than that many seconds. Invalid policy and read failures are never cached.
+
+| Cached | GitHub requests for an organization repository without a policy file |
+| --- | --- |
+| Nothing | At most four |
+| The organization's fallback | Two |
+| Both | None |
+
+These counts leave out retries and the hourly token exchange.
+
+`stampbot_repo_config_loads_total{status="cached"}` counts events whose policy
+came from memory. The `webhook.get_repo_config` span appears only when Stampbot
+had to ask GitHub for at least one file.
 
 See the [repository policy reference](repository-policy.md#policy-keys) for every
 field and validation rule.
@@ -198,8 +218,9 @@ An unknown word returns an ignored result.
 
 For every review command, a configured `allowed_approvers` list adds a
 second requirement to the role in the table. The commenter must match by
-login or team membership. Help stays available to everyone. ChatOps does
-not apply PR author, label or title filters.
+login or team membership. Help stays available to everyone, within the
+[comment limits](#comment-limits). ChatOps does not apply PR author, label or
+title filters.
 
 ## GitHub writes
 
@@ -207,10 +228,31 @@ Stampbot may create:
 
 - an approval review;
 - a dismissal of one of its own active approvals;
-- a review comment describing invalid policy on a newly opened pull request; or
+- a review comment describing invalid policy on a newly opened pull request;
+- an issue comment explaining a team rule that can't work; or
 - an issue comment in response to `@stampbot help`.
 
 Stampbot does not dismiss another identity's review or merge a pull request.
+
+### Comment limits
+
+People without access to a repository can cause the last three, so each replica
+limits them over any one-hour window:
+
+- the same text appears once per pull request; and
+- each installation gets at most 60 help comments, 60 about an invalid policy,
+  and 60 about a team rule.
+
+When posting fails, the attempt still counts toward the 60, but the same text can
+be tried again.
+
+`stampbot_comments_suppressed_total` counts what a limit stopped. Its `reason`
+is `repeat` or `budget`, and its `comment` is `help`, `config_error`, or
+`team_rule`. A refused help command also counts as
+`stampbot_chatops_commands_total{command="help",status="throttled"}`.
+
+Approvals and dismissals have no limit. They already need someone with access,
+and dropping a dismissal would leave a revoked approval active.
 
 ## Metrics service
 
@@ -238,6 +280,7 @@ HTTP listener. ServiceMonitor selects only the metrics Service.
 | `stampbot_pr_dismissals_total` | Counter | `trigger_type`, `status` |
 | `stampbot_pr_dismissal_duration_seconds` | Histogram | none |
 | `stampbot_chatops_commands_total` | Counter | `command`, `status` |
+| `stampbot_comments_suppressed_total` | Counter | `comment`, `reason` |
 | `stampbot_github_api_requests_total` | Counter | `operation`, `status` |
 | `stampbot_github_api_request_duration_seconds` | Histogram | `operation` |
 | `stampbot_github_api_rate_limit_remaining` | Gauge | `installation_id` |
@@ -321,10 +364,10 @@ per hour per active installation.
 Repository and pull request objects are lazy. A GitHub operation requests only
 the resources it reads or writes, and the remaining rate limit comes from the
 `x-ratelimit-*` headers of those responses instead of a separate request. The
-App's bot login is read once per hour. Parsed repository policy is kept for at
-most 1,024 repositories per replica.
+App's bot login is read once per hour. Each replica keeps at most 1,024
+repository policies and 1,024 fallback policies.
 
-Logs scrub common GitHub token formats. Operators still need to remove private
+Logs replace GitHub tokens with `[REDACTED]`. Operators still need to remove private
 repository and customer data before sharing logs.
 
 ## Distribution

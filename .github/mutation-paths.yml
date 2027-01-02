@@ -1,0 +1,12 @@
+# Files that can change a mutation testing result. The Mutation Scope job in
+# ci.yml skips the run for a push that changes none of them. ci.yml itself isn't
+# listed because action updates change it so often. After changing the mutation
+# job, add the do_mutants label to the pull request.
+mutation:
+  - 'stampbot/**'
+  - 'tests/**'
+  - 'settings.toml'
+  - 'pyproject.toml'
+  - 'poetry.lock'
+  - 'cosmic-ray.toml'
+  - '.python-version'

@@ -62,10 +62,10 @@ jobs:
           git diff --exit-code -- requirements.txt
 
       - name: Run ruff format
-        run: poetry run ruff format --check stampbot/ tests/ .github/scripts/
+        run: poetry run ruff format --check stampbot/ tests/ tools/ .github/scripts/
 
       - name: Run ruff check
-        run: poetry run ruff check stampbot/ tests/ .github/scripts/
+        run: poetry run ruff check stampbot/ tests/ tools/ .github/scripts/
 
       - name: Lint GitHub Actions workflows
         run: actionlint
@@ -110,6 +110,14 @@ jobs:
             --cov-report=html \
             --cov-report=term-missing
 
+      # These run here, not in a job of their own, because this is a required check.
+      - name: Test the VEX triage tool
+        if: matrix.python-version == '3.14'
+        working-directory: tools/vex-triage
+        run: |
+          uv run --locked mypy
+          uv run --locked pytest
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
         if: matrix.python-version == '3.14'
@@ -128,11 +136,39 @@ jobs:
           path: htmlcov/
           retention-days: 30
 
+  # A mutation run takes about two hours, so a push gets one only when it changes
+  # something the result depends on. The do_mutants label asks for one on a PR.
+  mutation-scope:
+    name: Mutation Scope
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'do_mutants')
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ github.event_name == 'pull_request' || steps.paths.outputs.mutation == 'true' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+
+      - name: Compare the push with the mutation inputs
+        id: paths
+        if: github.event_name == 'push'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: .github/mutation-paths.yml
+
   mutation-test:
     name: Mutation Testing
     runs-on: ubuntu-latest
-    # Run on push to main, or on PRs with the 'do_mutants' label
-    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'do_mutants')
+    needs: [mutation-scope]
+    if: needs.mutation-scope.outputs.run == 'true'
+    # A newer run on the same ref replaces this one. A push that skips mutation
+    # testing never joins the group, so it doesn't cancel a run in progress.
+    concurrency:
+      group: mutation-${{ github.ref }}
+      cancel-in-progress: true
     permissions:
       contents: read
       pull-requests: write
@@ -391,6 +427,10 @@ jobs:
   deploy-reports:
     name: Deploy Reports to GitHub Pages
     runs-on: ubuntu-latest
+    # A deployment replaces the whole site. When mutation testing is skipped or
+    # superseded, GitHub skips this job too and the published reports stay. After a
+    # skipped run they're still current. After a superseded one, the newer run
+    # replaces them.
     needs: [test, mutation-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
@@ -660,7 +700,7 @@ jobs:
       - name: Load PR image
         run: docker load --input "$RUNNER_TEMP/pr-image/stampbot.tar"
 
-      # Both steps run inside the image with the checkout mounted read-only, so
+      # These steps run inside the image with the checkout mounted read-only, so
       # they inspect the interpreters that ship rather than copies of them. The
       # venv on PATH must hold exactly what requirements.txt declares; the base
       # interpreter, which the venv cannot see, must hold nothing at all. The
@@ -684,6 +724,17 @@ jobs:
           --volume "${GITHUB_WORKSPACE}:/src:ro"
           "${IMAGE}"
           /usr/local/bin/python3 -I -B /src/.github/scripts/check_image_contents.py /dev/null
+
+      # The chart mounts the root filesystem read-only, but docker run and Cloud
+      # Run don't. This check leaves out --read-only so it tests file ownership.
+      - name: Confirm the app user can't change the code it runs
+        env:
+          IMAGE: ${{ needs.build-pr-image.outputs.image-id }}
+        run: >-
+          docker run --pull=never --rm --network none --cap-drop ALL
+          --volume "${GITHUB_WORKSPACE}:/src:ro"
+          "${IMAGE}"
+          python -I -B /src/.github/scripts/check_image_permissions.py /app /opt/venv
 
       - name: Check runtime assumptions in OpenVEX
         env:
@@ -710,20 +761,17 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.run_full_ci)
     permissions:
-      contents: write  # For pushing VEX branches
+      contents: read
       packages: read
-      models: read
-      issues: write
-      pull-requests: write
+      issues: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.triage.outputs.changed }}
+      commit: ${{ steps.checkout.outputs.commit }}
+      issues: ${{ steps.triage.outputs.issues }}
     steps:
-      - name: Generate app token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          app-id: ${{ vars.AUTOMATION_ID }}
-          private-key: ${{ secrets.AUTOMATION_SECRET }}
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        id: checkout
         with:
           ref: main
 
@@ -763,462 +811,133 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Parse vulnerabilities
-        id: parse
-        run: |
-          # Extract vulnerabilities from Trivy JSON output. Keep every package occurrence
-          # because one CVE can apply to several packages in the image.
-          VULNS=$(jq -r '
-            def normalize_purl:
-              if . == null or . == "" then
-                ""
-              else
-                split("?")[0] | sub("@[^/@]*$"; "")
-              end;
-
-            def package_purl:
-              if (.PkgIdentifier.PURL // "") != "" then
-                (.PkgIdentifier.PURL | normalize_purl)
-              elif (.Class // "") == "os-pkgs" or (.Type // "") == "debian" then
-                "pkg:deb/debian/\(.PkgName)"
-              elif (.Type // "") == "python-pkg" then
-                "pkg:pypi/\(.PkgName)"
-              elif (.PkgPath // "" | test("site-packages|dist-info")) then
-                "pkg:pypi/\(.PkgName)"
-              else
-                "pkg:deb/debian/\(.PkgName)"
-              end;
-
-            [.Results[]? | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] |
-            map({
-              id: .VulnerabilityID,
-              severity: .Severity,
-              title: .Title,
-              description: .Description,
-              primary_url: .PrimaryURL,
-              packages: [{
-                name: .PkgName,
-                installed_version: .InstalledVersion,
-                fixed_version: (.FixedVersion // ""),
-                purl: package_purl
-              }]
-            }) |
-            group_by(.id) |
-            map({
-              id: .[0].id,
-              severity: .[0].severity,
-              title: .[0].title,
-              description: .[0].description,
-              primary_url: .[0].primary_url,
-              packages: ([.[].packages[]] | unique_by(.purl) | sort_by(.name))
-            }) |
-            sort_by(.id)
-          ' trivy-results.json)
-
-          # Check if any vulnerabilities found
-          VULN_COUNT=$(echo "$VULNS" | jq 'length')
-          if [ "$VULN_COUNT" -eq 0 ]; then
-            echo "No high or critical vulnerabilities found"
-            echo "has_vulns=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          # Filter out packages already covered by matching VEX statements.
-          NEW_VULNS=$(echo "$VULNS" | jq --slurpfile vex .openvex.json '
-            def normalize_purl:
-              if . == null or . == "" then
-                ""
-              else
-                split("?")[0] | sub("@[^/@]*$"; "")
-              end;
-
-            def statement_components($statement):
-              [
-                $statement.products[]? |
-                if ((.subcomponents // []) | length) > 0 then
-                  .subcomponents[]?."@id"
-                else
-                  ."@id"
-                end |
-                normalize_purl
-              ];
-
-            def statement_is_container_wildcard($statement):
-              any($statement.products[]?;
-                (."@id" | startswith("pkg:oci/")) and (((.subcomponents // []) | length) == 0)
-              );
-
-            def is_covered($id; $purl):
-              any($vex[0].statements[]?;
-                .vulnerability.name == $id and
-                (statement_is_container_wildcard(.) or (statement_components(.) | index($purl)))
-              );
-
-            map(
-              . as $vuln |
-              .packages = [
-                $vuln.packages[] |
-                select(.purl as $purl | is_covered($vuln.id; $purl) | not)
-              ] |
-              select((.packages | length) > 0)
-            )
-          ')
-
-          NEW_VULN_COUNT=$(echo "$NEW_VULNS" | jq 'length')
-          if [ "$NEW_VULN_COUNT" -eq 0 ]; then
-            echo "All vulnerabilities already handled in VEX"
-            echo "has_vulns=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Found $NEW_VULN_COUNT new vulnerabilities to analyze"
-          echo "has_vulns=true" >> "$GITHUB_OUTPUT"
-
-          # Save for next step (escape for GitHub Actions)
-          {
-            echo "vuln_data<<EOF"
-            echo "$NEW_VULNS"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Analyze and remediate vulnerabilities
-        if: steps.parse.outputs.has_vulns == 'true'
+      # The scan skips a finding that one of these titles names. An author can edit
+      # the title after a maintainer adds the label, so count only issues that the
+      # scan opened or whose author has access to this repository.
+      - name: Read the open security issues and VEX pull request
+        # Naming the shell turns on pipefail, so a failed request stops the scan.
+        shell: bash
         env:
-          # GITHUB_TOKEN drives the GitHub Models AI call (models:read) and the
-          # security-issue creation; app installation tokens lack models:read.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # APP_TOKEN opens the VEX PR as the automation app so its CI runs --
-          # PRs opened with GITHUB_TOKEN are suppressed by Actions loop detection.
-          APP_TOKEN: ${{ steps.app-token.outputs.token }}
-          VULN_DATA: ${{ steps.parse.outputs.vuln_data }}
+          # The branch that Propose VEX Statements pushes. There's only one, so
+          # there's one pull request to review, and later scans add to it.
+          VEX_BRANCH: security/vex-scan
         run: |
-          set -euo pipefail
-
-          # Application context for AI analysis
-          APP_CONTEXT="This is stampbot, a GitHub App that automatically approves pull requests.
-
-          Security-relevant application context:
-          - Uses PEM-format private keys for JWT signing (RS256) to authenticate as a GitHub App
-          - Makes outbound HTTPS connections to GitHub API only
-          - Does NOT parse CMS, PKCS#7, S/MIME, or PKCS#12 files
-          - Does NOT accept untrusted cryptographic input
-          - Does NOT process user-uploaded files
-          - Protobuf is only used for outbound OTLP trace export to a trusted collector
-          - The application runs in a container and processes GitHub webhook events"
-
-          BASE_SHA=$(git rev-parse HEAD)
-          BULK_BRANCH="security/vex-bulk-$(date -u +%Y%m%d%H%M%S)"
-          UPDATED_CVES=$(mktemp)
-
-          # File an issue asking a person to triage the finding. The loop calls
-          # this whenever the model can't settle a finding, so one bad reply
-          # never stops the rest of the run.
-          manual_review_issue() {
-            echo "::warning::$(printf '%s' "$REVIEW_REASON" | head -n1) Creating a manual review issue for $CVE_ID"
-            gh issue create \
-              --title "Security: Manual review needed for $CVE_ID" \
-              --label "security" \
-              --body "## Vulnerability Details
-
-          | Field | Value |
-          |-------|-------|
-          | CVE | $CVE_ID |
-          | Packages | $PACKAGE_NAMES |
-          | Severity | $SEVERITY |
-
-          ## Packages
-          $PACKAGE_SUMMARY
-
-          ## Description
-          $TITLE
-
-          $DESCRIPTION
-
-          ## Reference
-          $PRIMARY_URL
-
-          ## Action Required
-          $REVIEW_REASON
-
-          Please manually review whether this vulnerability affects stampbot and either:
-          1. Add a VEX statement to \`.openvex.json\` if not affected
-          2. Investigate remediation if affected"
-          }
-
-          git checkout -B "$BULK_BRANCH" "$BASE_SHA"
-
-          # Process each vulnerability
-          echo "$VULN_DATA" | jq -c '.[]' | while read -r vuln; do
-            CVE_ID=$(echo "$vuln" | jq -r '.id')
-            SEVERITY=$(echo "$vuln" | jq -r '.severity')
-            TITLE=$(echo "$vuln" | jq -r '.title')
-            DESCRIPTION=$(echo "$vuln" | jq -r '.description')
-            PRIMARY_URL=$(echo "$vuln" | jq -r '.primary_url')
-            PACKAGE_SUMMARY=$(echo "$vuln" | jq -r '
-              .packages[] |
-              "- \(.name) (installed: \(.installed_version), fixed: \(
-                if (.fixed_version // "") == "" then "none available" else .fixed_version end
-              ), purl: \(.purl))"
-            ')
-            PACKAGE_NAMES=$(echo "$vuln" | jq -r '[.packages[].name] | unique | join(", ")')
-            SUBCOMPONENTS=$(echo "$vuln" | jq -c '[.packages[].purl] | unique | sort')
-
-            echo "::group::Analyzing $CVE_ID"
-            echo "Packages:"
-            echo "$PACKAGE_SUMMARY"
-            echo "Severity: $SEVERITY"
-            echo "Title: $TITLE"
-
-            # Check for existing issue
-            EXISTING_ISSUE=$(gh issue list --search "$CVE_ID in:title" --json number --jq '.[0].number // empty' || true)
-            if [ -n "$EXISTING_ISSUE" ]; then
-              echo "Issue #$EXISTING_ISSUE already exists for $CVE_ID, skipping"
-              echo "::endgroup::"
-              continue
-            fi
-
-            # Build AI prompt
-          PROMPT="Analyze whether this vulnerability affects the application.
-
-          Vulnerability: $CVE_ID
-          Packages:
-          $PACKAGE_SUMMARY
-          Severity: $SEVERITY
-          Title: $TITLE
-          Description: $DESCRIPTION
-          Reference: $PRIMARY_URL
-
-          Application context:
-          $APP_CONTEXT
-
-          Based on how this application uses the affected package, determine if the vulnerability is exploitable.
-
-          Respond with JSON only:
-          {
-            \"affected\": true or false,
-            \"justification\": \"one of: component_not_present, vulnerable_code_not_present, vulnerable_code_not_in_execute_path, vulnerable_code_cannot_be_controlled_by_adversary, inline_mitigations_already_exist\",
-            \"impact_statement\": \"Brief explanation of why the app is or is not affected\"
-          }"
-
-            # Call GitHub Models API with retries. Keep the response body and
-            # curl's own errors apart: only the body is parsed.
-            REPLY_FILE=$(mktemp)
-            REVIEW_REASON=""
-            API_OK=false
-            for attempt in 1 2 3; do
-              echo "AI API attempt $attempt..."
-              if curl -sS --fail-with-body --output "$REPLY_FILE" \
-                -H "Authorization: Bearer $GITHUB_TOKEN" \
-                -H "Content-Type: application/json" \
-                "https://models.github.ai/inference/chat/completions" \
-                -d "$(jq -n \
-                  --arg prompt "$PROMPT" \
-                  '{
-                    model: "openai/gpt-4o",
-                    messages: [{role: "user", content: $prompt}],
-                    response_format: {type: "json_object"},
-                    temperature: 0.1
-                  }')"; then
-                API_OK=true
-                break
-              fi
-              if [ "$attempt" -lt 3 ]; then
-                echo "Attempt $attempt failed, retrying..."
-                sleep $((attempt * 5))
-              fi
-            done
-
-            # parse-reply exits non-zero when the reply isn't usable, for example
-            # a code-fenced answer with extra text or a missing field.
-            VERDICT=""
-            if [ "$API_OK" != true ]; then
-              REVIEW_REASON="The AI API failed after 3 attempts."
-            elif ! VERDICT=$(python3 .github/scripts/vex_triage.py parse-reply "$REPLY_FILE" 2>"$REPLY_FILE.err"); then
-              REVIEW_REASON="The AI reply couldn't be used: $(cat "$REPLY_FILE.err")"
-            fi
-
-            rm -f "$REPLY_FILE" "$REPLY_FILE.err"
-
-            if [ -n "$REVIEW_REASON" ]; then
-              manual_review_issue
-              echo "::endgroup::"
-              continue
-            fi
-
-            AFFECTED=$(echo "$VERDICT" | jq -r '.affected')
-            JUSTIFICATION=$(echo "$VERDICT" | jq -r '.justification')
-            IMPACT_STATEMENT=$(echo "$VERDICT" | jq -r '.impact_statement')
-
-            echo "AI Analysis: affected=$AFFECTED, justification=$JUSTIFICATION"
-
-            if [ "$AFFECTED" = "false" ]; then
-              echo "Updating VEX statement for $CVE_ID"
-
-              # --flag=value keeps text such as "--help" from being read as an
-              # option.
-              if python3 .github/scripts/vex_triage.py apply .openvex.json \
-                --id="$CVE_ID" \
-                --title="$TITLE" \
-                --justification="$JUSTIFICATION" \
-                --impact="$IMPACT_STATEMENT" \
-                --products="$SUBCOMPONENTS" \
-                --timestamp="$(date -u +"%Y-%m-%dT%H:%M:%SZ")" 2>"$REPLY_FILE.err"; then
-                echo "- $CVE_ID: $PACKAGE_NAMES" >> "$UPDATED_CVES"
-              else
-                REVIEW_REASON="The VEX update failed: $(cat "$REPLY_FILE.err")"
-                manual_review_issue
-              fi
-              rm -f "$REPLY_FILE.err"
-            else
-              # Create security issue
-              echo "Creating security issue for $CVE_ID"
-              gh issue create \
-                --title "Security: $CVE_ID affects stampbot" \
-                --label "security" \
-                --body "## Vulnerability Details
-
-          | Field | Value |
-          |-------|-------|
-          | CVE | $CVE_ID |
-          | Packages | $PACKAGE_NAMES |
-          | Severity | $SEVERITY |
-
-          ## Packages
-          $PACKAGE_SUMMARY
-
-          ## Description
-          $TITLE
-
-          $DESCRIPTION
-
-          ## AI Analysis
-          **Impact Statement:** $IMPACT_STATEMENT
-
-          ## Reference
-          $PRIMARY_URL
-
-          ## Recommended Actions
-          1. Update affected packages if patched versions are available
-          2. If no fix available, implement mitigations or accept risk
-
-          ---
-          *This issue was automatically generated by the scheduled security scan.*"
-            fi
-
-            echo "::endgroup::"
-          done
-
-          if git diff --quiet -- .openvex.json; then
-            echo "No VEX updates were generated"
-            echo "Security scan complete"
-            exit 0
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues?state=open&labels=security&per_page=100" \
+            --jq '.[] | select(.pull_request | not) | select(.user.login == "github-actions[bot]"
+              or (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))) | {title}' |
+            jq --slurp . > open-issues.json
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$VEX_BRANCH" \
+            --jq '.[0].head.sha // empty')
+          if [ -n "$head" ]; then
+            gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/$GITHUB_REPOSITORY/contents/.openvex.json?ref=$head" > proposed.openvex.json
           fi
 
-          UPDATED_CVE_LIST=$(cat "$UPDATED_CVES")
+      - name: Set up uv
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          cache: true
+          install_args: uv
+          version: "2026.8.3"
 
-          python3 .github/scripts/vex_triage.py validate .openvex.json
+      - name: Assess new findings
+        id: triage
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: >-
+          uv run --locked --no-dev --project tools/vex-triage vex-triage assess
+          trivy-results.json .openvex.json
+          --proposed proposed.openvex.json
+          --issues open-issues.json
+          --output vex-triage
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .openvex.json
-          git commit -m "chore(security): update VEX statements from scheduled scan"
-          git push origin "$BULK_BRANCH"
+      - name: Save the results
+        if: steps.triage.outputs.changed == 'true' || steps.triage.outputs.issues != '[]'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vex-triage
+          path: vex-triage/
+          if-no-files-found: error
+          retention-days: 14
 
-          NEW_PR_URL=$(GH_TOKEN="$APP_TOKEN" gh pr create \
-            --title "chore(security): update VEX statements from scheduled scan" \
-            --body "## Summary
-          - Update VEX statements for all not-affected vulnerabilities found by the scheduled scan
-          - Cover all currently reported vulnerable packages for each CVE
+  # A separate job, so the packages that the assessment installs never run on a
+  # machine that holds the automation app's key.
+  scheduled-security-pull-request:
+    name: Propose VEX Statements
+    runs-on: ubuntu-latest
+    needs: [scheduled-security-scan]
+    if: needs.scheduled-security-scan.outputs.changed == 'true'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
 
-          ## CVEs Updated
-          $UPDATED_CVE_LIST
+      - name: Download the results
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: vex-triage
+          path: vex-triage
 
-          ---
-          *This PR was automatically generated by the scheduled security scan.*")
-          NEW_PR_NUMBER=$(echo "$NEW_PR_URL" | grep -oE '[0-9]+$' || true)
-          echo "Created PR: $NEW_PR_URL"
+      # A change merged since the scan started would be undone, so stop and let
+      # the next scan start from it.
+      - name: Update the VEX document
+        env:
+          SCANNED_COMMIT: ${{ needs.scheduled-security-scan.outputs.commit }}
+        run: |
+          git diff --exit-code "$SCANNED_COMMIT" HEAD -- .openvex.json
+          cp vex-triage/openvex.json .openvex.json
 
-          # Close previous scheduled-scan PRs whose VEX statements are now fully
-          # contained in this run's .openvex.json. Each run branches from main and
-          # re-adds every still-uncovered CVE, so a newer PR is normally a superset
-          # of the older open ones, leaving them redundant.
-          #
-          # Reduce a VEX file to a sorted set of "status|cve|product" tuples so two
-          # files can be compared with `comm`. A normalized purl drops version/
-          # qualifier noise, and container-level products are expanded to their
-          # subcomponents to match the granularity used when statements are written.
-          vex_statement_tuples() {
-            jq -r '
-              def normalize_purl:
-                if . == null or . == "" then
-                  ""
-                else
-                  split("?")[0] | sub("@[^/@]*$"; "")
-                end;
+      # The automation app opens the pull request, because CI doesn't run on one
+      # opened with GITHUB_TOKEN.
+      - name: Generate app token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ vars.AUTOMATION_ID }}
+          private-key: ${{ secrets.AUTOMATION_SECRET }}
+          permission-contents: write
+          permission-pull-requests: write
 
-              .statements[]? | . as $s |
-              ( [
-                  $s.products[]? |
-                  if ((.subcomponents // []) | length) > 0 then
-                    .subcomponents[]?."@id"
-                  else
-                    ."@id"
-                  end
-                  | normalize_purl
-                ] ) as $products |
-              $products[] | "\($s.status)|\($s.vulnerability.name)|\(.)"
-            ' "$1" | sort -u
-          }
+      - name: Open or update the VEX pull request
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: security/vex-scan
+          add-paths: .openvex.json
+          commit-message: "chore(security): update VEX statements from scheduled scan"
+          title: "chore(security): update VEX statements from scheduled scan"
+          body-path: vex-triage/pull-request.md
+          delete-branch: true
 
-          NEW_TUPLES=$(mktemp)
-          vex_statement_tuples .openvex.json > "$NEW_TUPLES"
+  scheduled-security-issues:
+    name: Open Security Issue (${{ matrix.issue.id }})
+    runs-on: ubuntu-latest
+    needs: [scheduled-security-scan]
+    if: needs.scheduled-security-scan.outputs.issues != '[]'
+    permissions:
+      issues: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        issue: ${{ fromJSON(needs.scheduled-security-scan.outputs.issues) }}
+    steps:
+      - name: Download the issue text
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: vex-triage
 
-          gh pr list --state open --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("security/vex-bulk-")) | .number' |
-          while read -r PR; do
-            [ -z "$PR" ] && continue
-            [ "$PR" = "$NEW_PR_NUMBER" ] && continue
-
-            OLD_BRANCH=$(gh pr view "$PR" --json headRefName --jq '.headRefName')
-            if ! git fetch --quiet origin "$OLD_BRANCH" 2>/dev/null; then
-              echo "Could not fetch branch for PR #$PR ($OLD_BRANCH), skipping"
-              continue
-            fi
-
-            OLD_FILE=$(mktemp)
-            if ! git show "origin/$OLD_BRANCH:.openvex.json" > "$OLD_FILE" 2>/dev/null; then
-              echo "PR #$PR has no .openvex.json, skipping"
-              rm -f "$OLD_FILE"
-              continue
-            fi
-
-            OLD_TUPLES=$(mktemp)
-            vex_statement_tuples "$OLD_FILE" > "$OLD_TUPLES"
-
-            # Skip empty results so we never close a PR that added no statements.
-            if [ ! -s "$OLD_TUPLES" ]; then
-              echo "PR #$PR has no VEX statements, skipping"
-              rm -f "$OLD_FILE" "$OLD_TUPLES"
-              continue
-            fi
-
-            # Tuples present in the old PR but absent from this run's file. Empty
-            # means the old PR is a subset of (or equal to) the new one.
-            MISSING=$(comm -23 "$OLD_TUPLES" "$NEW_TUPLES")
-            if [ -z "$MISSING" ]; then
-              echo "Closing PR #$PR: superseded by #$NEW_PR_NUMBER"
-              gh pr close "$PR" \
-                --comment "Superseded by #$NEW_PR_NUMBER, which now includes all of this PR's VEX statements. Closing as redundant." \
-                --delete-branch || echo "::warning::Failed to close PR #$PR"
-            else
-              echo "Keeping PR #$PR: contains statements not in #$NEW_PR_NUMBER"
-            fi
-
-            rm -f "$OLD_FILE" "$OLD_TUPLES"
-          done
-
-          echo "Security scan complete"
+      - name: Open the issue
+        uses: peter-evans/create-issue-from-file@317443de07254248210a7c9e4ecd6633ed4822fa # v6.1.0
+        with:
+          title: ${{ matrix.issue.title }}
+          content-filepath: ${{ matrix.issue.id }}.md
+          labels: security
 
   helm-lint:
     name: Lint Helm Chart

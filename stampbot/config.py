@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+from dataclasses import InitVar, dataclass, field
 from typing import Any
 
 import regex  # type: ignore[import-untyped]
+import toml
 from dynaconf import Dynaconf  # type: ignore[import-untyped]
 
 from stampbot.principals import MAX_PRINCIPALS, PrincipalSet, parse_principals
@@ -25,7 +27,7 @@ MAX_LABEL_COUNT = 100
 
 # Default values for repo configuration
 # These can be overridden in settings.toml or per-repo stampbot.toml
-REPO_CONFIG_DEFAULTS = {
+REPO_CONFIG_DEFAULTS: dict[str, Any] = {
     "approval_labels": ["autoapprove", "stamp"],
     "auto_approve_on_label": True,
     "reapprove": False,
@@ -158,96 +160,134 @@ def get_setting(key: str, default: Any = None) -> Any:
     return settings.get(key, default)
 
 
+@dataclass
 class RepoConfig:
-    """Repository-specific configuration, merged with app defaults.
+    """Validated policy for one repository.
 
-    Configuration is loaded from the repo's stampbot.toml file and merged
-    with the app-level defaults defined in REPO_CONFIG_DEFAULTS or settings.
+    The constructor takes raw settings, one argument per ``stampbot.toml`` key,
+    and validates them. ``REPO_CONFIG_DEFAULTS`` holds the default for each key.
+
+    A config with ``config_error`` set exists only to report the problem. It
+    must never decide an approval or a dismissal: handlers return as soon as
+    they see the error, before they read a policy setting. Only
+    :meth:`fail_closed` creates one.
+
+    Attributes:
+        approval_labels: Labels that trigger auto-approval.
+        auto_approve_on_label: Whether to auto-approve when a label is added.
+        reapprove: Whether to re-approve when new commits are pushed.
+        chatops_enabled: Whether ChatOps commands are enabled.
+        chatops_required_permission: Minimum repository permission for ChatOps
+            commands.
+        approve_commands: Commands that trigger approval.
+        unapprove_commands: Commands that dismiss approval.
+        required_labels: Labels required for auto-approval eligibility (any match).
+        required_title_patterns: Regex patterns for the PR title (any match).
+        allowed_authors: Pull request authors allowed for label approval (any
+            match). The constructor takes logins and ``@org/team`` entries.
+        allowed_approvers: Logins and teams allowed to request label approvals
+            or to issue approval and dismissal commands.
+        allowed_users: Deprecated constructor argument that adds logins to
+            ``allowed_authors``.
+        allowed_teams: Deprecated constructor argument that adds teams to
+            ``allowed_authors``. Bare slugs mean the repository owner's
+            organization.
+        config_error: Error that repository users may see, when the policy is
+            unusable.
+        config_error_detail: Full error for operator logs. ``config_error`` may
+            be a redacted summary of it.
+        deprecated_settings: Deprecated settings in use.
+        author_filter_from_defaults: Whether the author filter came from the
+            service defaults rather than a policy file.
+        author_filter_source: Where the author filter came from, for messages.
+        approver_filter_from_defaults: Whether the approver filter came from the
+            service defaults rather than a policy file.
+        approver_filter_source: Where the approver filter came from, for messages.
     """
 
-    def __init__(
-        self,
-        approval_labels: list[str],
-        auto_approve_on_label: bool,
-        reapprove: bool,
-        chatops_enabled: bool,
-        chatops_required_permission: str,
-        approve_commands: list[str],
-        unapprove_commands: list[str],
-        required_labels: list[str] | None = None,
-        required_title_patterns: list[str] | None = None,
-        allowed_authors: list[str] | None = None,
-        allowed_users: list[str] | None = None,
-        allowed_teams: list[str] | None = None,
-        config_error: str | None = None,
-        allowed_approvers: list[str] | None = None,
-    ):
-        """Initialize repo configuration.
+    approval_labels: list[str]
+    auto_approve_on_label: bool
+    reapprove: bool
+    chatops_enabled: bool
+    chatops_required_permission: str
+    approve_commands: list[str]
+    unapprove_commands: list[str]
+    required_labels: list[str] = field(default_factory=list)
+    required_title_patterns: list[str] = field(default_factory=list)
+    allowed_authors: PrincipalSet = field(default_factory=PrincipalSet)
+    allowed_approvers: PrincipalSet = field(default_factory=PrincipalSet)
+    allowed_users: InitVar[list[str] | None] = None
+    allowed_teams: InitVar[list[str] | None] = None
+    config_error: str | None = None
+    config_error_detail: str | None = None
+    deprecated_settings: tuple[str, ...] = field(default=(), init=False)
+    author_filter_from_defaults: bool = field(default=False, init=False)
+    author_filter_source: str = field(default=SERVICE_DEFAULTS_SOURCE, init=False)
+    approver_filter_from_defaults: bool = field(default=False, init=False)
+    approver_filter_source: str = field(default=SERVICE_DEFAULTS_SOURCE, init=False)
+    _compiled_title_patterns: list[Any] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self, allowed_users: object, allowed_teams: object) -> None:
+        """Validate the raw settings and store them parsed.
 
         Args:
-            approval_labels: Labels that trigger auto-approval
-            auto_approve_on_label: Whether to auto-approve when label is added
-            reapprove: Whether to re-approve when new commits are pushed
-            chatops_enabled: Whether chatops commands are enabled
-            chatops_required_permission: Minimum repo permission for chatops commands
-            approve_commands: Commands that trigger approval
-            unapprove_commands: Commands that dismiss approval
-            required_labels: Labels required for auto-approval eligibility (any match)
-            required_title_patterns: Regex patterns for PR title (any match)
-            allowed_authors: Pull request author logins and ``@org/team`` entries
-                allowed for label approval (any match)
-            allowed_users: Deprecated alias of ``allowed_authors`` for logins
-            allowed_teams: Deprecated alias of ``allowed_authors`` for teams;
-                bare slugs mean the repository owner's organization
-            config_error: Config error message if config was invalid
-            allowed_approvers: Logins and teams allowed to request label approvals
-                or to issue approval and dismissal commands
+            allowed_users: Deprecated ``allowed_users`` setting, or None.
+            allowed_teams: Deprecated ``allowed_teams`` setting, or None.
+
+        Raises:
+            ValueError: If a setting is invalid.
         """
         self.approval_labels = self._validate_string_list(
-            approval_labels, "approval_labels", maximum=MAX_LABEL_COUNT
+            self.approval_labels, "approval_labels", maximum=MAX_LABEL_COUNT
         )
-        self.auto_approve_on_label = self._validate_bool(
-            auto_approve_on_label, "auto_approve_on_label"
-        )
-        self.reapprove = self._validate_bool(reapprove, "reapprove")
-        self.chatops_enabled = self._validate_bool(chatops_enabled, "chatops_enabled")
-        self.chatops_required_permission = self._validate_required_permission(
-            chatops_required_permission
-        )
+        for setting in ("auto_approve_on_label", "reapprove", "chatops_enabled"):
+            self._validate_bool(getattr(self, setting), setting)
+        self._validate_required_permission(self.chatops_required_permission)
         self.approve_commands = self._validate_string_list(
-            approve_commands,
-            "approve_commands",
+            self.approve_commands, "approve_commands"
         )
         self.unapprove_commands = self._validate_string_list(
-            unapprove_commands,
-            "unapprove_commands",
+            self.unapprove_commands, "unapprove_commands"
         )
         self.required_labels = self._validate_string_list(
-            [] if required_labels is None else required_labels,
+            [] if self.required_labels is None else self.required_labels,
             "required_labels",
             maximum=MAX_LABEL_COUNT,
         )
-        title_patterns = required_title_patterns if required_title_patterns is not None else []
+        title_patterns = (
+            [] if self.required_title_patterns is None else self.required_title_patterns
+        )
         self._compiled_title_patterns = self._compile_title_patterns(title_patterns)
         self.required_title_patterns = list(title_patterns)
         self.allowed_authors, self.deprecated_settings = self._parse_author_filter(
-            allowed_authors, allowed_users, allowed_teams
+            self.allowed_authors, allowed_users, allowed_teams
         )
-        self.allowed_approvers = parse_principals(
-            [] if allowed_approvers is None else allowed_approvers, "allowed_approvers"
-        )
-        self.approver_filter_from_defaults = False
-        self.approver_filter_source = SERVICE_DEFAULTS_SOURCE
-        # True when the author filter came from service defaults, not a policy file.
-        self.author_filter_from_defaults = False
-        # Plain description of where the author filter came from, for messages.
-        self.author_filter_source = SERVICE_DEFAULTS_SOURCE
-        self.config_error = config_error
-        # Full error for operator logs; config_error may be a redacted summary.
-        self.config_error_detail = config_error
+        self.allowed_approvers = self._parse_principals(self.allowed_approvers, "allowed_approvers")
+        if self.config_error_detail is None:
+            self.config_error_detail = self.config_error
 
     @staticmethod
+    def _parse_principals(value: object, setting: str, **options: bool) -> PrincipalSet:
+        """Parse a login and team list, accepting an unset or already parsed one.
+
+        Args:
+            value: Raw setting, None, or a parsed set.
+            setting: Setting name used in errors.
+            **options: Passed to :func:`~stampbot.principals.parse_principals`.
+
+        Returns:
+            The parsed entries.
+
+        Raises:
+            ValueError: If the value isn't a list of valid entries.
+        """
+        if isinstance(value, PrincipalSet):
+            return value
+        return parse_principals([] if value is None else value, setting, **options)
+
+    @classmethod
     def _parse_author_filter(
+        cls,
         allowed_authors: object,
         allowed_users: object,
         allowed_teams: object,
@@ -255,7 +295,7 @@ class RepoConfig:
         """Merge the author filter and its deprecated aliases into one set.
 
         Args:
-            allowed_authors: ``allowed_authors`` setting, or None.
+            allowed_authors: ``allowed_authors`` setting.
             allowed_users: Deprecated ``allowed_users`` setting, or None.
             allowed_teams: Deprecated ``allowed_teams`` setting, or None.
 
@@ -265,17 +305,9 @@ class RepoConfig:
         Raises:
             ValueError: If a setting is invalid or the merged list is too long.
         """
-        authors = parse_principals(
-            [] if allowed_authors is None else allowed_authors, "allowed_authors"
-        )
-        users = parse_principals(
-            [] if allowed_users is None else allowed_users, "allowed_users", allow_teams=False
-        )
-        teams = parse_principals(
-            [] if allowed_teams is None else allowed_teams,
-            "allowed_teams",
-            bare_name_is_team=True,
-        )
+        authors = cls._parse_principals(allowed_authors, "allowed_authors")
+        users = cls._parse_principals(allowed_users, "allowed_users", allow_teams=False)
+        teams = cls._parse_principals(allowed_teams, "allowed_teams", bare_name_is_team=True)
         merged = authors.union(users).union(teams)
         if len(merged) > MAX_PRINCIPALS:
             raise ValueError(
@@ -325,22 +357,18 @@ class RepoConfig:
             raise
 
     @staticmethod
-    def _validate_bool(value: object, setting: str) -> bool:
+    def _validate_bool(value: object, setting: str) -> None:
         """Require a boolean without coercing strings or integers.
 
         Args:
             value: Parsed application or repository setting.
             setting: Setting name used in the validation error.
 
-        Returns:
-            The validated boolean.
-
         Raises:
             ValueError: If the setting is not a boolean.
         """
         if not isinstance(value, bool):
             raise ValueError(f"{setting} must be a boolean")
-        return value
 
     @staticmethod
     def _validate_string_list(
@@ -370,14 +398,11 @@ class RepoConfig:
         return list(values)
 
     @staticmethod
-    def _validate_required_permission(permission: object) -> str:
+    def _validate_required_permission(permission: object) -> None:
         """Require the ChatOps permission threshold to be a supported value.
 
         Args:
             permission: Parsed application or repository setting.
-
-        Returns:
-            The validated permission name.
 
         Raises:
             ValueError: If the permission is not one of GitHub's repository levels.
@@ -388,7 +413,6 @@ class RepoConfig:
                 f"{permission}. "
                 f"Valid values: {', '.join(REPO_PERMISSION_LEVELS)}"
             )
-        return permission
 
     @staticmethod
     def _compile_title_patterns(patterns: list[str]) -> list[Any]:
@@ -442,21 +466,11 @@ class RepoConfig:
         Returns:
             Structurally valid built-in configuration with config_error set.
         """
-        config = cls(
-            approval_labels=["autoapprove", "stamp"],
-            auto_approve_on_label=True,
-            reapprove=False,
-            chatops_enabled=True,
-            chatops_required_permission="maintain",
-            approve_commands=["approve", "stamp"],
-            unapprove_commands=["unapprove", "unstamp"],
-            required_labels=[],
-            required_title_patterns=[],
+        return cls(
+            **REPO_CONFIG_DEFAULTS,
             config_error=message or "Invalid configuration",
+            config_error_detail=detail or None,
         )
-        if detail:
-            config.config_error_detail = detail
-        return config
 
     def is_pr_eligible(
         self,
@@ -576,8 +590,6 @@ class RepoConfig:
         Returns:
             RepoConfig with merged settings
         """
-        import toml
-
         # Start with defaults
         defaults = cls._get_defaults() if defaults is None else dict(defaults)
 
@@ -598,26 +610,8 @@ class RepoConfig:
             }
         merged = {**defaults, **repo_settings}
 
-        title_patterns = merged.get("required_title_patterns", [])
-
-        repo_config = cls(
-            approval_labels=merged.get("approval_labels", []),
-            auto_approve_on_label=merged.get("auto_approve_on_label", True),
-            reapprove=merged.get("reapprove", False),
-            chatops_enabled=merged.get("chatops_enabled", True),
-            chatops_required_permission=merged.get(
-                "chatops_required_permission",
-                "maintain",
-            ),
-            approve_commands=merged.get("approve_commands", ["approve", "stamp"]),
-            unapprove_commands=merged.get("unapprove_commands", ["unapprove", "unstamp"]),
-            required_labels=merged.get("required_labels", []),
-            required_title_patterns=title_patterns,
-            allowed_authors=merged.get("allowed_authors"),
-            allowed_approvers=merged.get("allowed_approvers"),
-            allowed_users=merged.get("allowed_users"),
-            allowed_teams=merged.get("allowed_teams"),
-        )
+        # Keys that aren't settings are ignored.
+        repo_config = cls(**{key: merged[key] for key in REPO_CONFIG_DEFAULTS if key in merged})
         repo_config.author_filter_from_defaults = author_filter_from_defaults
         repo_config.approver_filter_from_defaults = "allowed_approvers" not in repo_settings
         if not author_filter_from_defaults:
@@ -635,22 +629,7 @@ class RepoConfig:
         Returns:
             RepoConfig using app-level defaults
         """
-        defaults = cls._get_defaults()
-        repo_config = cls(
-            approval_labels=defaults["approval_labels"],
-            auto_approve_on_label=defaults["auto_approve_on_label"],
-            reapprove=defaults["reapprove"],
-            chatops_enabled=defaults["chatops_enabled"],
-            chatops_required_permission=defaults["chatops_required_permission"],
-            approve_commands=defaults["approve_commands"],
-            unapprove_commands=defaults["unapprove_commands"],
-            required_labels=defaults["required_labels"],
-            required_title_patterns=defaults["required_title_patterns"],
-            allowed_authors=defaults["allowed_authors"],
-            allowed_approvers=defaults["allowed_approvers"],
-            allowed_users=defaults["allowed_users"],
-            allowed_teams=defaults["allowed_teams"],
-        )
+        repo_config = cls(**cls._get_defaults())
         repo_config.author_filter_from_defaults = True
         repo_config.approver_filter_from_defaults = True
         return repo_config
