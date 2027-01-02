@@ -2,8 +2,16 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "title": "Stampbot Helm chart values",
   "type": "object",
-  "additionalProperties": true,
+  "additionalProperties": false,
   "properties": {
+    "global": {
+      "description": "Helm passes a parent chart's global values here. This chart doesn't read them.",
+      "type": "object"
+    },
+    "enabled": {
+      "description": "For a parent chart's dependency condition. This chart doesn't read it.",
+      "type": "boolean"
+    },
     "replicaCount": {
       "type": "integer",
       "minimum": 1
@@ -87,7 +95,7 @@
       "properties": {
         "type": {
           "type": "string",
-          "enum": ["ClusterIP", "NodePort", "LoadBalancer", "ExternalName"]
+          "enum": ["ClusterIP", "NodePort", "LoadBalancer"]
         },
         "port": {
           "type": "integer",
@@ -95,9 +103,8 @@
           "maximum": 65535
         },
         "targetPort": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65535
+          "description": "Has no effect. Accepted because helm upgrade --reuse-values sends the default from older charts.",
+          "const": 8000
         },
         "annotations": {
           "type": "object"

@@ -2,8 +2,8 @@
   "@context": "https://openvex.dev/ns/v0.2.0",
   "@id": "https://github.com/dannysauer/stampbot/.openvex.json",
   "author": "Danny Sauer <github@dannysauer.com>",
-  "timestamp": "2026-12-19T15:27:41Z",
-  "version": 49,
+  "timestamp": "2027-01-02T01:52:32Z",
+  "version": 50,
   "statements": [
     {
       "vulnerability": {
@@ -967,6 +967,21 @@
       "status": "not_affected",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The Python slim base includes libsqlite3 for CPython's optional sqlite3 module. Stampbot uses GitHub for repository data and caches policy in memory. It opens no SQLite database and runs no FTS5 queries. The packaged application and virtual environment contain no SQLite imports or FTS5 references. Reassess if a runtime dependency starts using SQLite."
+    },
+    {
+      "vulnerability": {
+        "@id": "https://nvd.nist.gov/vuln/detail/CVE-2026-159452",
+        "name": "CVE-2026-159452",
+        "description": "SQLite before 3.55.0 heap buffer overflow via FTS5 fts5PoslistFilterCallback()"
+      },
+      "products": [
+        {
+          "@id": "pkg:deb/debian/libsqlite3-0"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "libsqlite3-0 comes with the python:3.14-slim base image, where CPython's optional sqlite3 module and Debian's login-record library, liblastlog2, use it. The overflow needs a process to open a crafted database, or one whose FTS5 tables an attacker can write, and then run a full-text search on it. Stampbot keeps no database and starts no other programs. Neither its code nor any runtime dependency in requirements.txt imports sqlite3, and the running server never loads the library. Reassess if a runtime dependency starts using SQLite."
     }
   ]
 }

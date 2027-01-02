@@ -97,8 +97,6 @@ service:
   type: ClusterIP
   # service.port -- Port exposed by the Service.
   port: 80
-  # service.targetPort -- Stampbot container port.
-  targetPort: 8000
   # service.annotations -- Annotations added to the Service.
   annotations: {}
 
@@ -211,8 +209,8 @@ config:
   # config.logLevel -- STAMPBOT_LOG_LEVEL.
   logLevel: INFO
   # config.repoConfigCacheSeconds -- STAMPBOT_REPO_CONFIG_CACHE_SECONDS. Seconds to keep a
-  # repository's parsed stampbot.toml in memory before re-reading it. Set 0 to read policy
-  # on every event.
+  # parsed policy, from the repository or its organization, in memory before
+  # re-reading it. Set 0 to read policy on every event.
   repoConfigCacheSeconds: 300
   # config.otelEnabled -- STAMPBOT_OTEL_ENABLED.
   otelEnabled: false

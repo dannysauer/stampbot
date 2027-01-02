@@ -30,7 +30,7 @@
     },
     {
       "description": "Group Python packages",
-      "matchManagers": ["pip_setup", "poetry"],
+      "matchManagers": ["pip_setup", "poetry", "pep621"],
       "groupName": "python dependencies"
     },
     {
@@ -40,8 +40,8 @@
       "groupName": "opentelemetry"
     },
     {
-      "description": "Keep the Poetry Python support range managed manually",
-      "matchManagers": ["poetry"],
+      "description": "Keep the Python support ranges managed manually",
+      "matchManagers": ["poetry", "pep621"],
       "matchDepNames": ["python"],
       "enabled": false
     },

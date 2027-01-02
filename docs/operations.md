@@ -186,14 +186,17 @@ Tempo.
 | `200`, `success` or `ok` | Stampbot completed the handler. | Read the pull request timeline. |
 | `200`, `ignored` | The event was valid but did not require an action. | Check the action, labels, command, filters, and `reapprove`. |
 | `200`, `error` | Policy, payload fields, or a GitHub operation failed. | Read the response message and matching logs. |
-| `400` | The event header is missing or the body is not JSON. | Redeliver the unchanged event. |
+| `400` | The event header is missing, the request is malformed, the body is not JSON, or the connection dropped. | Redeliver the unchanged event. |
 | `401` | The signature is missing or invalid. | Compare the App webhook secret with the runtime Secret. |
+| `408` | The body didn't arrive within 10 seconds. | Check the network path and whether `stampbot_errors_total{error_type="body_read_timeout"}` is rising. Then redeliver the event. |
 | `413` | The body exceeds 1 MiB, by its `Content-Length` or by the bytes read. | Save only the delivery metadata and report a reproducible case. |
-| `503` | One or more App credentials are missing. | Check App ID, private key, and webhook secret. |
+| `503`, `Stampbot not configured` | One or more App credentials are missing. | Check App ID, private key, and webhook secret. |
+| `503`, `Too many uploads in progress` | The bodies the replica was receiving already held 128 MiB. | Look for clients that stall their uploads: check connection counts at the ingress and `stampbot_errors_total{error_type="body_buffer_full"}`. Then redeliver the event. |
 | `500`, `dismiss_failed` | Stampbot could not list reviews or dismiss every active approval. | Check the pull request timeline and matching logs. |
 | Other `500` | The handler raised unexpectedly. | Find the sanitized exception for the delivery window. |
 
-Stampbot does not schedule a retry. Before manually redelivering a failed
+Stampbot does not schedule a retry, and GitHub doesn't redeliver a failed
+webhook by itself. Before manually redelivering a failed
 dismissal, confirm that the request still applies. Redelivery acts on all
 currently active Stampbot approvals, including newer ones. After redelivery,
 check that the intended approvals are dismissed on the pull request timeline.
@@ -356,7 +359,7 @@ most 256 title characters. A timeout or engine error never creates an approval.
 
 | Symptom | Check |
 | --- | --- |
-| `@stampbot help` does nothing | Put the command alone on the first line of a new pull request comment. Check that its webhook reached Stampbot. |
+| `@stampbot help` does nothing | Put the command alone on the first line of a new pull request comment. Check that its webhook reached Stampbot. Each replica skips help it already posted on this pull request in the last hour, and all help once an installation has had 60 help comments in an hour. Check `stampbot_comments_suppressed_total`. |
 | Approve or unapprove is forbidden | Check the commenter's `chatops_required_permission` and their login or team membership against `allowed_approvers`. |
 | The command is unknown | Its word appears in `approve_commands` or `unapprove_commands`. |
 | A custom command is ignored | Use one word containing only letters, digits and underscores. |
@@ -408,7 +411,8 @@ curl -fsS http://127.0.0.1:9090/metrics
 | `stampbot_repo_config_loads_total` | Is policy found, defaulted, cached, or invalid? |
 | `stampbot_pr_approvals_total` | Are approval attempts succeeding? |
 | `stampbot_pr_dismissals_total` | Are dismissals succeeding? |
-| `stampbot_chatops_commands_total` | Are commands accepted, forbidden, or ignored? |
+| `stampbot_chatops_commands_total` | Are commands accepted, forbidden, throttled, or ignored? |
+| `stampbot_comments_suppressed_total` | Is someone making Stampbot post too many comments? |
 | `stampbot_github_api_requests_total` | Which GitHub operation fails? |
 | `stampbot_github_api_rate_limit_remaining` | Is an installation near its API limit? |
 | `stampbot_errors_total` | Which application error class is rising? |
@@ -500,3 +504,9 @@ Include:
 
 Remove tokens, private keys, webhook secrets, cloud account identifiers,
 customer data, and private repository content before sharing evidence.
+
+Stampbot replaces GitHub tokens with `[REDACTED]` in every log line, including
+lines from its libraries and, when it runs as `python -m stampbot`, from Uvicorn.
+It doesn't recognize any other secret. Review `DEBUG`
+output with extra care: PyGithub logs the full body of each GitHub response at
+that level, which can include private repository content.

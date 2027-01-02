@@ -16,7 +16,7 @@ def script(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return importlib.import_module("release_preview")
 
 
-@pytest.mark.parametrize("module", ["webhook_handler", "review_requests"])
+@pytest.mark.parametrize("module", ["webhook_handler", "review_requests", "chatops"])
 def test_squash_loses_breaking_subject_but_keeps_unreleased_work(
     script: ModuleType, module: str
 ) -> None:

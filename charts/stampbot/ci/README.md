@@ -80,25 +80,30 @@ CI discovers the new case without a workflow edit.
 If the chart renders a custom resource, install its CRD before `helm install`.
 Create `NAME-setup.sh` beside the values file.
 
-Use this shape:
+Follow this pattern, which `servicemonitor-setup.sh` uses:
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONTROLLER_VERSION="v1.2.3"
-CRD_URL="https://raw.githubusercontent.com/example/controller/${CONTROLLER_VERSION}/config/crd.yaml"
+CONTROLLER_COMMIT="FULL_COMMIT_SHA"
+CRD_SHA256="SHA256_OF_THE_FILE"
+CRD_URL="https://raw.githubusercontent.com/example/controller/${CONTROLLER_COMMIT}/config/crd.yaml"
 
-kubectl apply --server-side --filename "${CRD_URL}"
+crd_file="$(mktemp)"
+trap 'rm -f "${crd_file}"' EXIT
+curl --fail --silent --show-error --location --output "${crd_file}" "${CRD_URL}"
+echo "${CRD_SHA256}  ${crd_file}" | sha256sum --check --strict
+kubectl apply --server-side --filename "${crd_file}"
 kubectl wait \
   --for=condition=established \
   --timeout=60s \
   crd/widgets.example.com
 ```
 
-The names and URL in that block are reserved examples. Replace them with the
-real upstream project. Use an immutable commit or verify a release asset
-checksum. Do not download from a moving branch.
+The names, URL, commit, and checksum in that block are placeholders. Replace them
+with the real upstream project's. Do not download from a branch or tag, because
+either can move.
 
 Keep setup hooks idempotent. Install the smallest prerequisite that proves the
 case, and wait for it before Helm references the custom resource. CI calls the

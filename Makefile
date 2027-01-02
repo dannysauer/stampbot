@@ -1,4 +1,4 @@
-.PHONY: help venv install install-dev test lint format clean build docker-build docker-push helm-lint helm-template helm-validate helm-unittest helm-test helm-package run dev pre-commit pre-commit-install secrets-baseline act-lint act-test act-helm act-ci mutate mutate-report mutate-html mutate-survival mutate-clean
+.PHONY: help venv install install-dev test test-vex-triage lint format clean build docker-build docker-push helm-lint helm-template helm-validate helm-unittest helm-test helm-package run dev pre-commit pre-commit-install secrets-baseline act-lint act-test act-helm act-ci mutate mutate-report mutate-html mutate-survival mutate-clean
 
 # Variables
 IMAGE_NAME ?= stampbot
@@ -37,6 +37,9 @@ install-dev: $(VENV)/bin/activate ## Install development dependencies
 
 test: venv ## Run tests
 	$(PYTHON) -m pytest tests/ -v
+
+test-vex-triage: ## Type-check and test the VEX triage tool (needs uv)
+	cd tools/vex-triage && uv run --locked mypy && uv run --locked pytest
 
 # Mutation testing with Cosmic Ray
 COSMIC_RAY := $(VENV)/bin/cosmic-ray
@@ -92,12 +95,12 @@ mutate-clean: ## Remove mutation testing artifacts
 	rm -f $(MUTATION_DB) mutation-report.json mutation-report.html
 
 lint: venv ## Run linters
-	$(VENV)/bin/ruff check stampbot/ tests/
+	$(VENV)/bin/ruff check stampbot/ tests/ tools/
 	$(VENV)/bin/mypy stampbot/
 
 format: venv ## Format code
-	$(VENV)/bin/ruff format stampbot/ tests/
-	$(VENV)/bin/ruff check --fix stampbot/ tests/
+	$(VENV)/bin/ruff format stampbot/ tests/ tools/
+	$(VENV)/bin/ruff check --fix stampbot/ tests/ tools/
 
 clean: ## Clean build artifacts
 	rm -rf build/

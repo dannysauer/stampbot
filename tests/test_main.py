@@ -13,7 +13,9 @@ import httpx
 import pytest
 import structlog.contextvars
 from fastapi.testclient import TestClient
+from prometheus_client import REGISTRY
 
+from stampbot import main as main_module
 from stampbot.main import MAX_WEBHOOK_BODY_SIZE, _read_body_within_limit
 from stampbot.webhook_handler import WebhookHandler, webhook_handler
 from tests.conftest import load_fixture
@@ -497,6 +499,124 @@ async def test_webhook_streamed_body_at_limit_is_processed():
 
     assert response.status_code == 200
     assert response.json()["message"] == "pong"
+
+
+WEBHOOK_HEADERS = {
+    "Content-Type": "application/json",
+    "X-GitHub-Event": "ping",
+    "X-Hub-Signature-256": "sha256=fake",
+}
+
+
+def _error_count(error_type: str) -> float:
+    """Return how many errors of one type the process has counted."""
+    return REGISTRY.get_sample_value("stampbot_errors_total", {"error_type": error_type}) or 0.0
+
+
+async def test_webhook_stalled_body_times_out_and_closes_the_connection():
+    """A client that stops sending gets a 408 instead of a buffer for life."""
+    before = _error_count("body_read_timeout")
+
+    async def stalled_body():
+        yield b"{"
+        await asyncio.Event().wait()
+
+    with patch.object(main_module, "BODY_READ_TIMEOUT_SECONDS", 0.01):
+        async with _asgi_client() as client:
+            response = await client.post(
+                "/webhook", content=stalled_body(), headers=WEBHOOK_HEADERS
+            )
+
+    assert response.status_code == 408
+    assert response.headers["connection"] == "close"
+    assert main_module._body_budget.held == 0
+    assert _error_count("body_read_timeout") == before + 1
+
+
+async def test_webhook_bodies_share_a_memory_limit():
+    """A body that would pass the shared limit is refused, and finished ones free it."""
+    before = _error_count("body_buffer_full")
+    budget = main_module._BodyBudget(8)
+    reading = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_body():
+        yield b"{     "
+        reading.set()
+        await release.wait()
+        yield b"}"
+
+    async def post(client, content):
+        return await client.post("/webhook", content=content, headers=WEBHOOK_HEADERS)
+
+    with (
+        patch.object(main_module, "_body_budget", budget),
+        patch.object(webhook_handler, "verify_signature", return_value=True),
+    ):
+        async with _asgi_client() as client:
+            slow = asyncio.create_task(post(client, slow_body()))
+            await reading.wait()
+            refused = await post(client, b"{  }")
+            small = await post(client, b"{}")
+            health = await client.get("/health")
+            release.set()
+            finished = await slow
+            later = await post(client, b"{      }")
+
+    assert refused.status_code == 503
+    assert refused.headers["connection"] == "close"
+    assert _error_count("body_buffer_full") == before + 1
+    assert [r.status_code for r in (small, health, finished, later)] == [200] * 4
+    assert budget.held == 0
+
+
+async def test_webhook_client_disconnect_is_not_a_server_error():
+    """A client that hangs up mid-body counts as a client error, without a traceback."""
+    before = _error_count("client_disconnect")
+    incoming = [
+        {"type": "http.request", "body": b"{", "more_body": True},
+        {"type": "http.disconnect"},
+    ]
+    sent = []
+
+    async def receive():
+        return incoming.pop(0) if incoming else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/webhook",
+        "raw_path": b"/webhook",
+        "query_string": b"",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in WEBHOOK_HEADERS.items()],
+        "client": ("127.0.0.1", 1),
+        "server": ("testserver", 80),
+        "scheme": "http",
+        "http_version": "1.1",
+    }
+    # An exception that escaped the handler would be raised here.
+    await main_module.app(scope, receive, send)
+
+    assert _error_count("client_disconnect") == before + 1
+    assert all(message.get("status", 400) == 400 for message in sent)
+
+
+@pytest.mark.parametrize("value", ["abc", "-5", "0x10", ""])
+async def test_webhook_malformed_content_length_is_rejected(value):
+    """A length the HTTP parser let through is refused, and doesn't break metrics."""
+    before = _error_count("invalid_content_length")
+
+    async with _asgi_client() as client:
+        response = await client.post(
+            "/webhook", content=b"{}", headers={**WEBHOOK_HEADERS, "Content-Length": value}
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid Content-Length header"
+    assert _error_count("invalid_content_length") == before + 1
 
 
 def test_webhook_content_length_at_limit_is_processed(test_client: TestClient):
